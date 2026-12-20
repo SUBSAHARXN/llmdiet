@@ -1,0 +1,42 @@
+{
+  "name": "llmdiet",
+  "version": "0.1.0",
+  "description": "Zero-dependency local LLM proxy that prunes stale tool outputs, truncates oversized payloads, and strips old reasoning tokens to keep 16K-32K coding agents fast.",
+  "type": "module",
+  "bin": {
+    "llmdiet": "./bin/llmdiet.js"
+  },
+  "main": "./src/proxy.js",
+  "exports": {
+    ".": "./src/proxy.js",
+    "./optimizer": "./src/optimizer.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "python/llmdiet.py",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./bin/llmdiet.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "llm",
+    "proxy",
+    "llama-cpp",
+    "ollama",
+    "opencode",
+    "context",
+    "tokens",
+    "local-llm",
+    "coding-agent",
+    "openai-compatible"
+  ],
+  "author": "SUBSAHARXN <austinishubel@gmail.com>",
+  "license": "MIT"
+}

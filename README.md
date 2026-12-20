@@ -1,0 +1,91 @@
+# llmdiet
+
+A zero-dependency proxy that keeps local coding agents from choking on their own tool outputs.
+
+Local models with 16K or 32K context windows die fast when you wire them to an agent like OpenCode, Cline, Roo Code, or Aider. Six file reads and a stack trace later, you're sitting at 90% context and waiting a minute for every prefill. `llmdiet` sits between your agent and `llama-server`, Ollama, or LM Studio and trims dead weight out of every request before it hits your GPU.
+
+Built from daily use running a 35B MoE model on an 8 GB RTX 4060 laptop. After an hour of continuous shell commands, file reads, and edits in OpenCode, active context stayed flat at 12.6K (38% of a 32K window) with 76-93% KV cache hit rates.
+
+## Quick start
+
+Run it straight with `npx` (Node 18+, zero dependencies):
+
+```bash
+npx llmdiet --listen 8081 --upstream http://127.0.0.1:8080
+```
+
+Or install globally:
+
+```bash
+npm install -g llmdiet
+llmdiet -l 8081 -u http://127.0.0.1:8080
+```
+
+No Node on that machine? There is a standalone Python 3 file in `python/llmdiet.py` with the same flags and no pip dependencies:
+
+```bash
+python python/llmdiet.py --listen 8081 --upstream http://127.0.0.1:8080
+```
+
+Point your client's OpenAI-compatible base URL at `http://127.0.0.1:8081/v1` instead of talking to the model server directly.
+
+## What it does on each request
+
+1. **Prunes stale tool outputs.** By default, only the last 4 tool responses stay in full. Anything older (and over 200 chars) shrinks to `[llmdiet pruned older tool output: 4820 chars]`.
+2. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
+3. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
+4. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
+
+Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP and HTTPS upstreams. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
+
+## CLI options
+
+| Flag | Default | Description |
+|---|---|---|
+| `-l, --listen <port>` | `8081` | Local proxy port |
+| `-H, --host <addr>` | `127.0.0.1` | Bind address |
+| `-u, --upstream <url>` | `http://127.0.0.1:8080` | Upstream LLM server (`http://` or `https://`) |
+| `-k, --keep-recent-tools <n>` | `4` | Keep last N tool results intact (`0` disables pruning) |
+| `-m, --max-tool-chars <n>` | `3000` | Head+tail cap per tool output (`0` disables truncation) |
+| `--mode <off\|caveman\|wenyan>` | `off` | Optional prompt compression directive |
+| `--no-strip-reasoning` | off | Keep historical `reasoning_content` fields |
+| `-q, --quiet` | off | Hide per-request token savings logs |
+
+## OpenCode config example
+
+In `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local via llmdiet",
+      "options": {
+        "baseURL": "http://127.0.0.1:8081/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "local-model": {
+          "name": "Local Model",
+          "limit": { "context": 32768, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
+For Ollama, run `npx llmdiet -u http://127.0.0.1:11434`. For LM Studio, use `-u http://127.0.0.1:1234`.
+
+## Tradeoffs to know
+
+Pruning an old tool result invalidates the KV cache from that message onward on the turn it gets pruned, so you'll see cache hit rate dip briefly (say from 90% to 60%) before climbing back up. And if an agent needs an exact line from a file it read six tool calls ago, it will re-read that file. On a 16K-32K local window, that's a good trade; on a 200K+ cloud API, you probably don't need this tool.
+
+## Credits
+
+Originally inspired by the token-reduction ideas in [`token-savior`](https://github.com/Mibayy/token-savior), then rebuilt from scratch as a standalone HTTP proxy and tuned over months of local agent sessions.
+
+## License
+
+MIT
