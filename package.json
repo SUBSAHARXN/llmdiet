@@ -38,5 +38,13 @@
     "openai-compatible"
   ],
   "author": "SUBSAHARXN <austinishubel@gmail.com>",
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SUBSAHARXN/llmdiet.git"
+  },
+  "homepage": "https://github.com/SUBSAHARXN/llmdiet#readme",
+  "bugs": {
+    "url": "https://github.com/SUBSAHARXN/llmdiet/issues"
+  }
 }
