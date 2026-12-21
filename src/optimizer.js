@@ -86,6 +86,62 @@ export function extractErrorSignature(text) {
     .trim();
 }
 
+function normalizeVolatile(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    .replace(/\bses_[a-z0-9]{8,}\b/g, "<ses>")
+    .replace(/0x[0-9a-f]+/g, "<hex>")
+    .replace(/\b[0-9a-f]{12,}\b/g, "<id>")
+    .replace(/\d+/g, "#")
+    .replace(/\s+/g, " ")
+    .slice(0, 200)
+    .trim();
+}
+
+/**
+ * Detects silent repeat-call doom loops: consecutive assistant tool calls
+ * with identical (tool_name + exact arguments + normalized tool output),
+ * even when every call succeeds with no error string.
+ */
+export function detectRepeatCallLoop(messages) {
+  const toolOutById = new Map();
+  for (const m of messages) {
+    if (m?.role === "tool" && m.tool_call_id) {
+      const c = typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+          : "";
+      if (!c.startsWith("[llmdiet pruned")) {
+        toolOutById.set(m.tool_call_id, c);
+      }
+    }
+  }
+
+  let streak = 0;
+  let lastSig = null;
+
+  for (const m of messages) {
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue;
+    for (const tc of m.tool_calls) {
+      const name = tc?.function?.name || tc?.name || "";
+      const args = String(tc?.function?.arguments || "").trim();
+      const rawOut = tc?.id && toolOutById.has(tc.id) ? toolOutById.get(tc.id) : null;
+      if (!name || rawOut === null) continue;
+
+      const sig = `${name}|${args}|${normalizeVolatile(rawOut)}`;
+      if (sig === lastSig) {
+        streak++;
+      } else {
+        lastSig = sig;
+        streak = 1;
+      }
+    }
+  }
+  return { streak, signature: lastSig };
+}
+
 /**
  * Computes consecutive trailing identical error streak across tool outputs.
  * Different errors reset the streak to 1 (real debugging progress is never penalized).
@@ -204,10 +260,16 @@ export function optimizePayload(data, userOpts = {}) {
       }
     }
 
-    // Run error-signature loop detection BEFORE pruning so full recent error history is visible
+    // Run both error-signature and silent repeat-call loop detection BEFORE pruning
     if (opts.loopBreaker && rawToolTexts.length >= opts.loopSoft) {
-      const { streak } = detectErrorLoop(rawToolTexts);
+      const errLoop = detectErrorLoop(rawToolTexts);
+      const repLoop = detectRepeatCallLoop(msgs);
+      const isRepeat = repLoop.streak > errLoop.streak;
+      const streak = Math.max(errLoop.streak, repLoop.streak);
+      const kind = isRepeat ? "identical tool call" : "identical failure";
       stats.loopStreak = streak;
+      stats.loopKind = isRepeat ? "repeat_call" : "error";
+
       if (streak >= opts.loopHard) {
         stats.loopAction = "hard_break";
         if (Array.isArray(data.tools) && data.tools.length > 0) {
@@ -215,13 +277,13 @@ export function optimizePayload(data, userOpts = {}) {
         }
         appendSystemOrUserNudge(
           msgs,
-          `[LLMDIET CIRCUIT-BREAKER]: Identical failure repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocking error, and (3) what human input or strategy change is needed, then stop.`
+          `[LLMDIET CIRCUIT-BREAKER]: ${kind} repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocker, and (3) what human input or strategy change is needed, then stop.`
         );
       } else if (streak >= opts.loopSoft) {
         stats.loopAction = "soft_pivot";
         appendSystemOrUserNudge(
           msgs,
-          `[LLMDIET LOOP-BREAKER]: Same failure signature repeated ${streak}x in a row. Stop repeating variations of the same failing attempt. Diagnose the root cause and pivot to a fundamentally different approach.`
+          `[LLMDIET LOOP-BREAKER]: Same ${kind} repeated ${streak}x in a row. Stop repeating the exact same action. Diagnose why you are repeating it and pivot to a different step or report status to the user.`
         );
       }
     }

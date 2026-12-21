@@ -66,8 +66,8 @@ export function createProxyServer(config = {}) {
           if (stats.prunedTools) parts.push(`pruned ${stats.prunedTools} old tool${stats.prunedTools > 1 ? "s" : ""}`);
           if (stats.truncatedTools) parts.push(`truncated ${stats.truncatedTools}`);
           if (stats.strippedReasoning) parts.push(`stripped ${stats.strippedReasoning} reasoning`);
-          if (stats.loopAction === "soft_pivot") parts.push(`LOOP-BREAKER soft pivot (${stats.loopStreak}x same error)`);
-          if (stats.loopAction === "hard_break") parts.push(`CIRCUIT-BREAKER tripped (${stats.loopStreak}x -> tools paused)`);
+          if (stats.loopAction === "soft_pivot") parts.push(`LOOP-BREAKER soft pivot (${stats.loopStreak}x ${stats.loopKind === "repeat_call" ? "repeat call" : "same error"})`);
+          if (stats.loopAction === "hard_break") parts.push(`CIRCUIT-BREAKER tripped (${stats.loopStreak}x ${stats.loopKind === "repeat_call" ? "repeat call" : "same error"} -> tools paused)`);
           console.log(
             `[llmdiet] #${totalRequests} saved ~${formatNum(stats.estSavedTokens)} tok (${parts.join(", ")}) | total: ~${formatNum(totalSavedTokens)} tok`
           );

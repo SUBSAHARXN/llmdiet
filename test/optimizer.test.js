@@ -198,3 +198,34 @@ test("batch pruning preserves KV cache prefix across 3 of 4 turns", () => {
   assert.deepEqual(r9.data.messages.slice(0, 8), r8.data.messages.slice(0, 8));
   assert.deepEqual(r11.data.messages.slice(0, 8), r8.data.messages.slice(0, 8));
 });
+
+test("repeat-call breaker catches silent identical tool spam even when calls succeed", () => {
+  const msgs = [{ role: "user", content: "Create checkpoint." }];
+  for (let i = 1; i <= 6; i++) {
+    msgs.push({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: `tc_${i}`, type: "function", function: { name: "session.create", arguments: '{"title":"Draft checkpoint"}' } }]
+    });
+    msgs.push({ role: "tool", tool_call_id: `tc_${i}`, content: `Created session ses_abc12345${i} ok` });
+  }
+  const payload = { tools: [{ type: "function", function: { name: "session.create" } }], messages: msgs };
+  const { data, stats } = optimizePayload(payload, { loopSoft: 3, loopHard: 6 });
+  assert.equal(stats.loopAction, "hard_break");
+  assert.equal(stats.loopKind, "repeat_call");
+  assert.equal(data.tool_choice, "none");
+});
+
+test("repeat-call breaker ignores legitimate repeated tool calls with different args or changing outputs", () => {
+  const msgs = [
+    { role: "assistant", content: "", tool_calls: [{ id: "1", function: { name: "read", arguments: '{"path":"a.js"}' } }] },
+    { role: "tool", tool_call_id: "1", content: "file a" },
+    { role: "assistant", content: "", tool_calls: [{ id: "2", function: { name: "read", arguments: '{"path":"b.js"}' } }] },
+    { role: "tool", tool_call_id: "2", content: "file b" },
+    { role: "assistant", content: "", tool_calls: [{ id: "3", function: { name: "read", arguments: '{"path":"c.js"}' } }] },
+    { role: "tool", tool_call_id: "3", content: "file c" }
+  ];
+  const { data, stats } = optimizePayload({ tools: [{ type: "function", function: { name: "read" } }], messages: msgs });
+  assert.equal(stats.loopAction, "none");
+  assert.equal(data.tool_choice, undefined);
+});
