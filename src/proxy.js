@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import { optimizePayload, DEFAULT_OPTIONS } from "./optimizer.js";
+import { optimizePayload, createSessionMemory, DEFAULT_OPTIONS } from "./optimizer.js";
 
 const OPTIMIZABLE_PATHS = ["/v1/chat/completions", "/v1/responses", "/chat/completions"];
 
@@ -40,11 +40,14 @@ export function createProxyServer(config = {}) {
     loopSoft: config.loopSoft ?? DEFAULT_OPTIONS.loopSoft,
     loopHard: config.loopHard ?? DEFAULT_OPTIONS.loopHard,
     readThrashSoft: config.readThrashSoft ?? DEFAULT_OPTIONS.readThrashSoft,
-    readThrashHard: config.readThrashHard ?? DEFAULT_OPTIONS.readThrashHard
+    readThrashHard: config.readThrashHard ?? DEFAULT_OPTIONS.readThrashHard,
+    pingPongSoft: config.pingPongSoft ?? DEFAULT_OPTIONS.pingPongSoft,
+    pingPongHard: config.pingPongHard ?? DEFAULT_OPTIONS.pingPongHard
   };
 
   let totalSavedTokens = 0;
   let totalRequests = 0;
+  const sessionMemory = createSessionMemory();
 
   const server = http.createServer(async (req, res) => {
     let bodyBuf;
@@ -59,7 +62,7 @@ export function createProxyServer(config = {}) {
     if (isOptimizable(req.method, req.url) && bodyBuf.length > 0) {
       try {
         const parsed = JSON.parse(bodyBuf.toString("utf8"));
-        const { data, stats } = optimizePayload(parsed, optConfig);
+        const { data, stats } = optimizePayload(parsed, optConfig, sessionMemory);
         bodyBuf = Buffer.from(JSON.stringify(data), "utf8");
         totalRequests++;
         totalSavedTokens += stats.estSavedTokens;
@@ -75,7 +78,9 @@ export function createProxyServer(config = {}) {
               ? "repeat call"
               : stats.loopKind === "read_thrash"
                 ? "read thrash"
-                : "same error";
+                : stats.loopKind === "ping_pong"
+                  ? "ping-pong cycle"
+                  : "same error";
           if (stats.loopAction === "soft_pivot") parts.push(`LOOP-BREAKER soft pivot (${stats.loopStreak}x ${kindLabel})`);
           if (stats.loopAction === "hard_break") parts.push(`CIRCUIT-BREAKER tripped (${stats.loopStreak}x ${kindLabel} -> tools paused)`);
           console.log(

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { optimizePayload, detectErrorLoop } from "../src/optimizer.js";
+import { optimizePayload, detectErrorLoop, createSessionMemory } from "../src/optimizer.js";
 import { createProxyServer } from "../src/proxy.js";
 
 test("prunes stale tool outputs beyond keepRecentTools and keeps newest intact", () => {
@@ -318,4 +318,74 @@ test("read-thrash breaker nudges at 4x overlapping re-reads and hard-breaks at 8
   assert.equal(hard.stats.loopKind, "read_thrash");
   assert.equal(hard.data.tool_choice, "none");
   assert.match(hard.data.messages[hard.data.messages.length - 1].content, /\[LLMDIET CIRCUIT-BREAKER\]/);
+});
+
+test("ping-pong breaker catches alternating A->B->A->B cycles (soft at 3x, hard at 5x)", () => {
+  const makePingPong = (cycles) => {
+    const msgs = [{ role: "user", content: "Fix tests" }];
+    for (let i = 0; i < cycles; i++) {
+      msgs.push({ role: "assistant", content: "", tool_calls: [{ id: `a_${i}`, function: { name: "bash", arguments: '{"cmd":"pytest test_a.py"}' } }] });
+      msgs.push({ role: "tool", tool_call_id: `a_${i}`, content: "test_a output alpha" });
+      msgs.push({ role: "assistant", content: "", tool_calls: [{ id: `b_${i}`, function: { name: "bash", arguments: '{"cmd":"pytest test_b.py"}' } }] });
+      msgs.push({ role: "tool", tool_call_id: `b_${i}`, content: "test_b output beta" });
+    }
+    return { tools: [{ type: "function", function: { name: "bash" } }], messages: msgs };
+  };
+
+  const soft = optimizePayload(makePingPong(3));
+  assert.equal(soft.stats.loopAction, "soft_pivot");
+  assert.equal(soft.stats.loopKind, "ping_pong");
+  assert.equal(soft.data.tool_choice, undefined);
+
+  const hard = optimizePayload(makePingPong(5));
+  assert.equal(hard.stats.loopAction, "hard_break");
+  assert.equal(hard.stats.loopKind, "ping_pong");
+  assert.equal(hard.data.tool_choice, "none");
+  assert.match(hard.data.messages[hard.data.messages.length - 1].content, /ping-pong loop/);
+});
+
+test("cross-compaction sessionMemory catches read-thrash even after client wipes history", () => {
+  const mem = createSessionMemory();
+  // Batch 1 before compaction: full read + 2 overlapping re-reads
+  const req1 = {
+    tools: [{ type: "function", function: { name: "read" } }],
+    messages: [
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "read", arguments: '{"filePath":"app.py"}' } }] },
+      { role: "tool", tool_call_id: "c1", content: "full" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c2", function: { name: "read", arguments: '{"filePath":"app.py","offset":10,"limit":50}' } }] },
+      { role: "tool", tool_call_id: "c2", content: "slice1" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c3", function: { name: "read", arguments: '{"filePath":"app.py","offset":20,"limit":50}' } }] },
+      { role: "tool", tool_call_id: "c3", content: "slice2" }
+    ]
+  };
+  const r1 = optimizePayload(req1, {}, mem);
+  assert.equal(r1.stats.loopAction, "none");
+
+  // Client compacts! History is wiped, only 2 new overlapping reads remain in req2
+  const req2 = {
+    tools: [{ type: "function", function: { name: "read" } }],
+    messages: [
+      { role: "user", content: "Compacted summary..." },
+      { role: "assistant", content: "", tool_calls: [{ id: "c4", function: { name: "read", arguments: '{"filePath":"app.py","offset":15,"limit":60}' } }] },
+      { role: "tool", tool_call_id: "c4", content: "slice3" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c5", function: { name: "read", arguments: '{"filePath":"app.py","offset":25,"limit":40}' } }] },
+      { role: "tool", tool_call_id: "c5", content: "slice4" }
+    ]
+  };
+  const r2 = optimizePayload(req2, {}, mem);
+  assert.equal(r2.stats.loopAction, "soft_pivot");
+  assert.equal(r2.stats.loopKind, "read_thrash");
+  assert.equal(r2.stats.loopStreak, 4);
+
+  // An edit resets cross-compaction memory
+  const req3 = {
+    tools: [{ type: "function", function: { name: "edit" } }],
+    messages: [
+      { role: "assistant", content: "", tool_calls: [{ id: "c6", function: { name: "edit", arguments: '{"filePath":"app.py"}' } }] },
+      { role: "tool", tool_call_id: "c6", content: "ok" }
+    ]
+  };
+  const r3 = optimizePayload(req3, {}, mem);
+  assert.equal(r3.stats.loopAction, "none");
+  assert.equal(mem.redundantReads, 0);
 });

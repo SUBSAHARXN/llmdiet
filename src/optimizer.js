@@ -33,7 +33,9 @@ export const DEFAULT_OPTIONS = {
   loopSoft: 3,
   loopHard: 6,
   readThrashSoft: 4,
-  readThrashHard: 8
+  readThrashHard: 8,
+  pingPongSoft: 3,
+  pingPongHard: 5
 };
 
 function computeStaleIndices(indices, keepRecent, batchSize) {
@@ -307,10 +309,135 @@ function injectDirective(messages, mode) {
 }
 
 /**
+ * Detects alternating (ping-pong) tool-call cycles of period 2 or 3
+ * (e.g. A -> B -> A -> B -> A -> B, or A -> B -> C -> A -> B -> C).
+ * Period-1 identical repeats are handled by detectRepeatCallLoop.
+ */
+export function detectPingPongLoop(messages) {
+  const toolOutById = new Map();
+  for (const m of messages) {
+    if (m?.role === "tool" && m.tool_call_id) {
+      const c = typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+          : "";
+      if (!c.startsWith("[llmdiet pruned")) {
+        toolOutById.set(m.tool_call_id, c);
+      }
+    }
+  }
+
+  const sigs = [];
+  for (const m of messages) {
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue;
+    for (const tc of m.tool_calls) {
+      const name = tc?.function?.name || tc?.name || "";
+      const rawArgs = String(tc?.function?.arguments || "").trim();
+      const rawOut = tc?.id && toolOutById.has(tc.id) ? toolOutById.get(tc.id) : null;
+      if (!name || rawOut === null) continue;
+      let normArgs = rawArgs;
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          normArgs = JSON.stringify(parsed, Object.keys(parsed).sort());
+        }
+      } catch {
+        // keep rawArgs
+      }
+      sigs.push(`${name}|${normArgs}|${normalizeVolatile(rawOut)}`);
+    }
+  }
+
+  let bestCycles = 0;
+  let bestPeriod = 0;
+  for (const p of [2, 3]) {
+    if (sigs.length < p * 2) continue;
+    const tail = sigs.slice(-p);
+    // Skip if all elements in period are identical (that's period-1, not ping-pong)
+    if (new Set(tail).size < 2) continue;
+
+    let matches = 0;
+    for (let i = sigs.length - 1; i >= p; i--) {
+      if (sigs[i] === sigs[i - p]) matches++;
+      else break;
+    }
+    const cycles = Math.floor(matches / p) + 1;
+    if (cycles >= 2 && cycles > bestCycles) {
+      bestCycles = cycles;
+      bestPeriod = p;
+    }
+  }
+  return { cycles: bestCycles, period: bestPeriod };
+}
+
+/**
+ * Lightweight cross-request memory to survive OpenCode/client compactions.
+ * Tracks newly-seen tool_call IDs so overlapping re-reads across compaction
+ * boundaries are still caught, while resetting immediately on any edit/write/exec
+ * or after 15 minutes of inactivity.
+ */
+export function createSessionMemory(ttlMs = 15 * 60 * 1000) {
+  return {
+    ttlMs,
+    lastUpdated: 0,
+    seenCallIds: new Set(),
+    rangesByFile: new Map(),
+    redundantReads: 0,
+    hotFile: null
+  };
+}
+
+function updateSessionReadThrash(memory, messages, now = Date.now()) {
+  if (!memory) return { streak: 0, file: null };
+  if (memory.lastUpdated && now - memory.lastUpdated > memory.ttlMs) {
+    memory.seenCallIds.clear();
+    memory.rangesByFile.clear();
+    memory.redundantReads = 0;
+    memory.hotFile = null;
+  }
+  memory.lastUpdated = now;
+
+  for (const m of messages) {
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue;
+    for (const tc of m.tool_calls) {
+      const id = tc?.id;
+      if (!id || memory.seenCallIds.has(id)) continue;
+      memory.seenCallIds.add(id);
+      if (memory.seenCallIds.size > 600) {
+        const first = memory.seenCallIds.values().next().value;
+        memory.seenCallIds.delete(first);
+      }
+
+      const name = tc?.function?.name || tc?.name || "";
+      const args = String(tc?.function?.arguments || "").trim();
+      if (!name) continue;
+
+      const parsed = parseReadCall(name, args);
+      if (parsed) {
+        const ranges = memory.rangesByFile.get(parsed.path) || [];
+        if (ranges.some((r) => rangesOverlapMeaningfully(parsed, r))) {
+          memory.redundantReads++;
+          memory.hotFile = parsed.path;
+        }
+        ranges.push({ start: parsed.start, end: parsed.end });
+        memory.rangesByFile.set(parsed.path, ranges);
+      } else if (!SEARCH_ONLY_TOOL_RE.test(name)) {
+        memory.rangesByFile.clear();
+        memory.redundantReads = 0;
+        memory.hotFile = null;
+      }
+    }
+  }
+  return { streak: memory.redundantReads, file: memory.hotFile };
+}
+
+/**
  * Optimizes an OpenAI-compatible chat/completions or responses payload in place.
+ * Optional sessionMemory preserves read-thrash detection across client compactions.
  * Returns { data, stats }.
  */
-export function optimizePayload(data, userOpts = {}) {
+export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
   const opts = { ...DEFAULT_OPTIONS, ...userOpts };
   const stats = {
     savedChars: 0,
@@ -343,25 +470,39 @@ export function optimizePayload(data, userOpts = {}) {
       }
     }
 
-    // Run error-signature, silent repeat-call, and read-thrash loop detection BEFORE pruning
-    if (opts.loopBreaker && rawToolTexts.length >= Math.min(opts.loopSoft, opts.readThrashSoft)) {
-      const errLoop = detectErrorLoop(rawToolTexts);
-      const repLoop = detectRepeatCallLoop(msgs);
-      const readLoop = detectReadThrashLoop(msgs);
+    // Run all 5 loop detectors BEFORE pruning:
+    // 1. action-error, 2. identical repeat, 3. read-thrash, 4. ping-pong cycles, 5. cross-compaction memory
+    if (opts.loopBreaker) {
+      const errLoop = rawToolTexts.length >= opts.loopSoft ? detectErrorLoop(rawToolTexts) : { streak: 0 };
+      const repLoop = rawToolTexts.length >= opts.loopSoft ? detectRepeatCallLoop(msgs) : { streak: 0 };
+      const inReqRead = detectReadThrashLoop(msgs);
+      const memRead = updateSessionReadThrash(sessionMemory, msgs);
+      const readLoop = memRead.streak >= inReqRead.streak ? memRead : inReqRead;
+      const ppLoop = detectPingPongLoop(msgs);
 
       const errHard = errLoop.streak >= opts.loopHard;
       const repHard = repLoop.streak >= opts.loopHard;
       const readHard = readLoop.streak >= opts.readThrashHard;
+      const ppHard = ppLoop.cycles >= opts.pingPongHard;
+
       const errSoft = errLoop.streak >= opts.loopSoft;
       const repSoft = repLoop.streak >= opts.loopSoft;
       const readSoft = readLoop.streak >= opts.readThrashSoft;
+      const ppSoft = ppLoop.cycles >= opts.pingPongSoft;
 
-      if (errHard || repHard || readHard) {
+      if (errHard || repHard || readHard || ppHard) {
         stats.loopAction = "hard_break";
         if (Array.isArray(data.tools) && data.tools.length > 0) {
           data.tool_choice = "none";
         }
-        if (readHard && !errHard && !repHard) {
+        if (ppHard && !errHard && !repHard) {
+          stats.loopStreak = ppLoop.cycles;
+          stats.loopKind = "ping_pong";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET CIRCUIT-BREAKER]: Detected ${ppLoop.cycles}x alternating period-${ppLoop.period} ping-pong loop. Tools are paused for this turn. Summarize (1) what is verified working, (2) why the oscillating steps aren't converging, and (3) what strategy change or human input is needed.`
+          );
+        } else if (readHard && !errHard && !repHard) {
           stats.loopStreak = readLoop.streak;
           stats.loopKind = "read_thrash";
           appendSystemOrUserNudge(
@@ -379,9 +520,16 @@ export function optimizePayload(data, userOpts = {}) {
             `[LLMDIET CIRCUIT-BREAKER]: ${kind} repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocker, and (3) what human input or strategy change is needed, then stop.`
           );
         }
-      } else if (errSoft || repSoft || readSoft) {
+      } else if (errSoft || repSoft || readSoft || ppSoft) {
         stats.loopAction = "soft_pivot";
-        if (readSoft && !errSoft && !repSoft) {
+        if (ppSoft && !errSoft && !repSoft) {
+          stats.loopStreak = ppLoop.cycles;
+          stats.loopKind = "ping_pong";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET LOOP-BREAKER]: Alternating period-${ppLoop.period} cycle repeated ${ppLoop.cycles}x. Stop oscillating between the same actions — diagnose the root cause and pick a different approach or report status.`
+          );
+        } else if (readSoft && !errSoft && !repSoft) {
           stats.loopStreak = readLoop.streak;
           stats.loopKind = "read_thrash";
           appendSystemOrUserNudge(
