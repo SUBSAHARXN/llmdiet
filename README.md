@@ -34,7 +34,8 @@ Point your client's OpenAI-compatible base URL at `http://127.0.0.1:8081/v1` ins
 1. **Prunes stale tool outputs.** By default, only the last 4 tool responses stay in full. Anything older (and over 200 chars) shrinks to `[llmdiet pruned older tool output: 4820 chars]`.
 2. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
 3. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
-4. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
+4. **Error-signature doom-loop breaker.** Normalizes tool errors (stripping line numbers, UUIDs, and script numbers so `debug_live21.py` and `debug_live23.py` match). Different errors reset the counter so normal debugging is never interrupted. Hit the exact same error 3 times in a row and `llmdiet` injects a pivot prompt; hit it 6 times in a row and it pauses tool calls (`tool_choice: "none"`) so the agent stops spinning and reports what's blocking it.
+5. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
 
 Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP and HTTPS upstreams. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
 
@@ -49,6 +50,9 @@ Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP
 | `-m, --max-tool-chars <n>` | `3000` | Head+tail cap per tool output (`0` disables truncation) |
 | `--mode <off\|caveman\|wenyan>` | `off` | Optional prompt compression directive |
 | `--no-strip-reasoning` | off | Keep historical `reasoning_content` fields |
+| `--no-loop-breaker` | off | Disable error-signature doom-loop breaker |
+| `--loop-soft <n>` | `3` | Consecutive identical errors before pivot nudge |
+| `--loop-hard <n>` | `6` | Consecutive identical errors before pausing tools |
 | `-q, --quiet` | off | Hide per-request token savings logs |
 
 ## OpenCode config example

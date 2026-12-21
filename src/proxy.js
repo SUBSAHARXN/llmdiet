@@ -33,7 +33,10 @@ export function createProxyServer(config = {}) {
     maxToolChars: config.maxToolChars ?? DEFAULT_OPTIONS.maxToolChars,
     minPruneChars: config.minPruneChars ?? DEFAULT_OPTIONS.minPruneChars,
     mode: config.mode ?? DEFAULT_OPTIONS.mode,
-    stripReasoning: config.stripReasoning ?? DEFAULT_OPTIONS.stripReasoning
+    stripReasoning: config.stripReasoning ?? DEFAULT_OPTIONS.stripReasoning,
+    loopBreaker: config.loopBreaker ?? DEFAULT_OPTIONS.loopBreaker,
+    loopSoft: config.loopSoft ?? DEFAULT_OPTIONS.loopSoft,
+    loopHard: config.loopHard ?? DEFAULT_OPTIONS.loopHard
   };
 
   let totalSavedTokens = 0;
@@ -57,11 +60,13 @@ export function createProxyServer(config = {}) {
         totalRequests++;
         totalSavedTokens += stats.estSavedTokens;
 
-        if (!quiet && stats.savedChars > 0) {
+        if (!quiet && (stats.savedChars > 0 || stats.loopAction !== "none")) {
           const parts = [];
           if (stats.prunedTools) parts.push(`pruned ${stats.prunedTools} old tool${stats.prunedTools > 1 ? "s" : ""}`);
           if (stats.truncatedTools) parts.push(`truncated ${stats.truncatedTools}`);
           if (stats.strippedReasoning) parts.push(`stripped ${stats.strippedReasoning} reasoning`);
+          if (stats.loopAction === "soft_pivot") parts.push(`LOOP-BREAKER soft pivot (${stats.loopStreak}x same error)`);
+          if (stats.loopAction === "hard_break") parts.push(`CIRCUIT-BREAKER tripped (${stats.loopStreak}x -> tools paused)`);
           console.log(
             `[llmdiet] #${totalRequests} saved ~${formatNum(stats.estSavedTokens)} tok (${parts.join(", ")}) | total: ~${formatNum(totalSavedTokens)} tok`
           );

@@ -18,6 +18,9 @@ Options:
   -m, --max-tool-chars <n>       Truncate single tool output over N chars; 0 disables (default: 3000)
       --mode <off|caveman|wenyan> Optional system prompt compression mode (default: off)
       --no-strip-reasoning       Keep historical reasoning_content fields
+      --no-loop-breaker          Disable error-signature doom-loop circuit breaker
+      --loop-soft <n>            Consecutive identical errors before pivot nudge (default: 3)
+      --loop-hard <n>            Consecutive identical errors before pausing tools (default: 6)
   -q, --quiet                    Suppress per-request savings logs
   -v, --version                  Show version
   -h, --help                     Show this help
@@ -36,6 +39,9 @@ function parseArgs(argv) {
     maxToolChars: 3000,
     mode: "off",
     stripReasoning: true,
+    loopBreaker: true,
+    loopSoft: 3,
+    loopHard: 6,
     quiet: false
   };
 
@@ -90,6 +96,15 @@ function parseArgs(argv) {
       case "--no-strip-reasoning":
         cfg.stripReasoning = false;
         break;
+      case "--no-loop-breaker":
+        cfg.loopBreaker = false;
+        break;
+      case "--loop-soft":
+        cfg.loopSoft = Number(next());
+        break;
+      case "--loop-hard":
+        cfg.loopHard = Number(next());
+        break;
       case "-q":
       case "--quiet":
         cfg.quiet = true;
@@ -110,7 +125,7 @@ server.listen(cfg.listen, cfg.host, () => {
     `llmdiet v${pkg.version} listening on http://${cfg.host}:${cfg.listen}/v1 -> ${cfg.upstream}`
   );
   console.log(
-    `  keep-recent-tools=${cfg.keepRecentTools} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning}`
+    `  keep-recent-tools=${cfg.keepRecentTools} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
   );
 });
 

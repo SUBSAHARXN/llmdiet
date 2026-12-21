@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { optimizePayload } from "../src/optimizer.js";
+import { optimizePayload, detectErrorLoop } from "../src/optimizer.js";
 import { createProxyServer } from "../src/proxy.js";
 
 test("prunes stale tool outputs beyond keepRecentTools and keeps newest intact", () => {
@@ -117,4 +117,62 @@ test("proxy forwards optimized payload and streams SSE response end-to-end", asy
 
   await new Promise((r) => proxy.close(r));
   await new Promise((r) => mockUpstream.close(r));
+});
+
+test("loop breaker does NOT trigger on real debugging progress (different errors)", () => {
+  const payload = {
+    tools: [{ type: "function", function: { name: "bash" } }],
+    messages: [
+      { role: "tool", content: "ImportError: No module named foo" },
+      { role: "tool", content: "TypeError: expected int, got str at line 14" },
+      { role: "tool", content: "AssertionError: expected 42 got 41" }
+    ]
+  };
+  const { data, stats } = optimizePayload(payload);
+  assert.equal(stats.loopAction, "none");
+  assert.equal(stats.loopStreak, 1);
+  assert.equal(data.tool_choice, undefined);
+});
+
+test("loop breaker resets streak when a tool succeeds between errors", () => {
+  const { streak } = detectErrorLoop([
+    "Error: connection refused on port 8080",
+    "Error: connection refused on port 8081",
+    "Server listening OK",
+    "Error: connection refused on port 8082"
+  ]);
+  assert.equal(streak, 1);
+});
+
+test("loop breaker triggers soft pivot at 3x identical normalized errors (even with renamed scripts)", () => {
+  const payload = {
+    tools: [{ type: "function", function: { name: "bash" } }],
+    messages: [
+      { role: "user", content: "Fix the query." },
+      { role: "tool", content: 'debug_live21.py line 16: Error: Unknown type "Url"' },
+      { role: "tool", content: 'debug_live22.py line 24: Error: Unknown type "Url"' },
+      { role: "tool", content: 'debug_live23.py line 31: Error: Unknown type "Url"' }
+    ]
+  };
+  const { data, stats } = optimizePayload(payload, { loopSoft: 3, loopHard: 6 });
+  assert.equal(stats.loopAction, "soft_pivot");
+  assert.equal(stats.loopStreak, 3);
+  assert.equal(data.tool_choice, undefined); // tools stay enabled on soft pivot
+  assert.match(data.messages[3].content, /\[LLMDIET LOOP-BREAKER\]/);
+});
+
+test("loop breaker trips hard circuit breaker at 6x identical errors and pauses tools", () => {
+  const msgs = [{ role: "user", content: "Fix it." }];
+  for (let i = 1; i <= 6; i++) {
+    msgs.push({ role: "tool", content: `debug_live${i}.py line ${i * 3}: Error: Unknown type "Url"` });
+  }
+  const payload = {
+    tools: [{ type: "function", function: { name: "bash" } }],
+    messages: msgs
+  };
+  const { data, stats } = optimizePayload(payload, { loopSoft: 3, loopHard: 6 });
+  assert.equal(stats.loopAction, "hard_break");
+  assert.equal(stats.loopStreak, 6);
+  assert.equal(data.tool_choice, "none");
+  assert.match(data.messages[data.messages.length - 1].content, /\[LLMDIET CIRCUIT-BREAKER\]/);
 });

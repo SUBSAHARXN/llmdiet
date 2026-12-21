@@ -15,13 +15,25 @@ export const DIRECTIVES = {
   ].join("\n")
 };
 
+export const REMINDERS = {
+  off: "",
+  caveman: "[llmdiet: reply terse Caveman English, no filler]",
+  wenyan: "[llmdiet: think briefly in Classical Chinese; reply terse Caveman English]"
+};
+
 export const DEFAULT_OPTIONS = {
   keepRecentTools: 4,
   maxToolChars: 3000,
   minPruneChars: 200,
   mode: "off",
-  stripReasoning: true
+  stripReasoning: true,
+  loopBreaker: true,
+  loopSoft: 3,
+  loopHard: 6
 };
+
+const ERROR_RE =
+  /\b([a-z]*error|exception|traceback|failed|failure|fatal|panic|enoent|econnrefused|timeout|timed out|cannot query field|unknown type|invalid value|rejected)\b|"errors"\s*:\s*\[|exit code\s+[1-9]/i;
 
 function truncateText(text, maxChars) {
   if (!maxChars || text.length <= maxChars) return { text, savedChars: 0, truncated: false };
@@ -37,11 +49,80 @@ function pruneText(text, minPruneChars) {
   return { text: out, savedChars: Math.max(0, text.length - out.length), pruned: true };
 }
 
-export const REMINDERS = {
-  off: "",
-  caveman: "[llmdiet: reply terse Caveman English, no filler]",
-  wenyan: "[llmdiet: think briefly in Classical Chinese; reply terse Caveman English]"
-};
+/**
+ * Extracts a normalized error signature from tool output text.
+ * Returns null if the output does not look like a failure (so normal progress resets streak).
+ */
+export function extractErrorSignature(text) {
+  if (typeof text !== "string" || !text) return null;
+  if (text.startsWith("[llmdiet pruned older tool output:")) return null;
+  if (!ERROR_RE.test(text)) return null;
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const errLines = lines.filter((l) => ERROR_RE.test(l)).slice(0, 2);
+  const raw = (errLines.length > 0 ? errLines : lines.slice(-2)).join(" | ");
+
+  return raw
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    .replace(/0x[0-9a-f]+/g, "<hex>")
+    .replace(/\b[0-9a-f]{12,}\b/g, "<id>")
+    .replace(/\d+/g, "#")
+    .replace(/\s+/g, " ")
+    .slice(0, 180)
+    .trim();
+}
+
+/**
+ * Computes consecutive trailing identical error streak across tool outputs.
+ * Different errors reset the streak to 1 (real debugging progress is never penalized).
+ */
+export function detectErrorLoop(toolTexts) {
+  let streak = 0;
+  let lastSig = null;
+
+  for (const txt of toolTexts) {
+    const sig = extractErrorSignature(txt);
+    if (!sig) {
+      // Non-error output or pruned stub resets active streak
+      if (typeof txt === "string" && !txt.startsWith("[llmdiet pruned")) {
+        streak = 0;
+        lastSig = null;
+      }
+      continue;
+    }
+    if (sig === lastSig) {
+      streak++;
+    } else {
+      lastSig = sig;
+      streak = 1;
+    }
+  }
+  return { streak, signature: lastSig };
+}
+
+function appendSystemOrUserNudge(messages, text) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role === "user" || m?.role === "tool") {
+      if (typeof m.content === "string") {
+        if (!m.content.includes(text.slice(0, 24))) {
+          m.content = `${m.content}\n\n${text}`;
+        }
+        return;
+      }
+      if (Array.isArray(m.content)) {
+        m.content = [...m.content, { type: "text", text: `\n\n${text}` }];
+        return;
+      }
+    }
+  }
+  messages.push({ role: "user", content: text });
+}
 
 function injectDirective(messages, mode) {
   const directive = DIRECTIVES[mode];
@@ -61,7 +142,6 @@ function injectDirective(messages, mode) {
     messages.unshift({ role: "system", content: directive });
   }
 
-  // Append a tiny recency nudge on the latest user turn to prevent long-context drift
   const nudge = REMINDERS[mode];
   if (nudge) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -90,7 +170,9 @@ export function optimizePayload(data, userOpts = {}) {
     estSavedTokens: 0,
     prunedTools: 0,
     truncatedTools: 0,
-    strippedReasoning: 0
+    strippedReasoning: 0,
+    loopStreak: 0,
+    loopAction: "none" // "none" | "soft_pivot" | "hard_break"
   };
 
   if (!data || typeof data !== "object") return { data, stats };
@@ -101,8 +183,38 @@ export function optimizePayload(data, userOpts = {}) {
     injectDirective(msgs, opts.mode);
 
     const toolIndices = [];
+    const rawToolTexts = [];
     for (let i = 0; i < msgs.length; i++) {
-      if (msgs[i]?.role === "tool") toolIndices.push(i);
+      if (msgs[i]?.role === "tool") {
+        toolIndices.push(i);
+        const c = msgs[i].content;
+        if (typeof c === "string") rawToolTexts.push(c);
+        else if (Array.isArray(c)) {
+          rawToolTexts.push(c.filter((p) => p?.type === "text").map((p) => p.text).join("\n"));
+        }
+      }
+    }
+
+    // Run error-signature loop detection BEFORE pruning so full recent error history is visible
+    if (opts.loopBreaker && rawToolTexts.length >= opts.loopSoft) {
+      const { streak } = detectErrorLoop(rawToolTexts);
+      stats.loopStreak = streak;
+      if (streak >= opts.loopHard) {
+        stats.loopAction = "hard_break";
+        if (Array.isArray(data.tools) && data.tools.length > 0) {
+          data.tool_choice = "none";
+        }
+        appendSystemOrUserNudge(
+          msgs,
+          `[LLMDIET CIRCUIT-BREAKER]: Identical failure repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocking error, and (3) what human input or strategy change is needed, then stop.`
+        );
+      } else if (streak >= opts.loopSoft) {
+        stats.loopAction = "soft_pivot";
+        appendSystemOrUserNudge(
+          msgs,
+          `[LLMDIET LOOP-BREAKER]: Same failure signature repeated ${streak}x in a row. Stop repeating variations of the same failing attempt. Diagnose the root cause and pivot to a fundamentally different approach.`
+        );
+      }
     }
 
     const staleSet =
@@ -167,14 +279,33 @@ export function optimizePayload(data, userOpts = {}) {
     const items = data.input;
     const directive = DIRECTIVES[opts.mode];
     if (directive && typeof data.instructions === "string" && !data.instructions.includes("[LLMDIET PROTOCOL]")) {
-      data.instructions = `${directive}\n\n${data.instructions}`;
+      data.instructions = `${data.instructions}\n\n${directive}`;
     } else if (directive && !data.instructions) {
       data.instructions = directive;
     }
 
     const outIndices = [];
+    const rawOutTexts = [];
     for (let i = 0; i < items.length; i++) {
-      if (items[i]?.type === "function_call_output") outIndices.push(i);
+      if (items[i]?.type === "function_call_output") {
+        outIndices.push(i);
+        if (typeof items[i].output === "string") rawOutTexts.push(items[i].output);
+      }
+    }
+
+    if (opts.loopBreaker && rawOutTexts.length >= opts.loopSoft) {
+      const { streak } = detectErrorLoop(rawOutTexts);
+      stats.loopStreak = streak;
+      if (streak >= opts.loopHard) {
+        stats.loopAction = "hard_break";
+        if (Array.isArray(data.tools) && data.tools.length > 0) {
+          data.tool_choice = "none";
+        }
+        data.instructions = `${data.instructions || ""}\n\n[LLMDIET CIRCUIT-BREAKER]: Identical failure repeated ${streak}x in a row. Tools are paused. Summarize what works, the exact blocker, and stop.`.trim();
+      } else if (streak >= opts.loopSoft) {
+        stats.loopAction = "soft_pivot";
+        data.instructions = `${data.instructions || ""}\n\n[LLMDIET LOOP-BREAKER]: Same failure signature repeated ${streak}x in a row. Stop repeating the same failing attempt and pivot strategy.`.trim();
+      }
     }
 
     const staleSet =
