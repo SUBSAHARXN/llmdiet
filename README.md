@@ -4,7 +4,7 @@ A zero-dependency proxy that keeps local coding agents from choking on their own
 
 Local models with 16K or 32K context windows die fast when you wire them to an agent like OpenCode, Cline, Roo Code, or Aider. Six file reads and a stack trace later, you're sitting at 90% context and waiting a minute for every prefill. `llmdiet` sits between your agent and `llama-server`, Ollama, or LM Studio and trims dead weight out of every request before it hits your GPU.
 
-Built from daily use running a 35B MoE model on an 8 GB RTX 4060 laptop. After an hour of continuous shell commands, file reads, and edits in OpenCode, active context stayed flat at 12.6K (38% of a 32K window) with 76-93% KV cache hit rates.
+Built from daily use running a 35B MoE model on an 8 GB RTX 4060 laptop. After an hour of continuous shell commands, file reads, and edits in OpenCode, active context stayed flat at 12.6K (38% of a 32K window) with 76-93% KV cache hit rates. Paired with [Strata](https://github.com/Niko1221/Strata) on the same laptop, a 6-tool agentic turn dropped from 6,799 prompt tokens (7.21 s) to 2,033 tokens (4.61 s) at 40.2 tok/s decode.
 
 ## Quick start
 
