@@ -247,3 +247,75 @@ test("stripImages replaces image_url parts with text stub for vision-off servers
   assert.equal(data.messages[0].content[1].type, "text");
   assert.match(data.messages[0].content[1].text, /image omitted/);
 });
+
+test("read-thrash breaker allows non-overlapping pagination through a large file", () => {
+  const msgs = [{ role: "user", content: "Inspect big.py" }];
+  const slices = [
+    { offset: 1, limit: 100 },
+    { offset: 101, limit: 100 },
+    { offset: 201, limit: 100 },
+    { offset: 301, limit: 100 },
+    { offset: 401, limit: 100 }
+  ];
+  slices.forEach((s, idx) => {
+    msgs.push({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: `r_${idx}`, function: { name: "read", arguments: JSON.stringify({ filePath: "big.py", ...s }) } }]
+    });
+    msgs.push({ role: "tool", tool_call_id: `r_${idx}`, content: `lines ${s.offset}-${s.offset + s.limit}` });
+  });
+  const { data, stats } = optimizePayload({ tools: [{ type: "function", function: { name: "read" } }], messages: msgs });
+  assert.equal(stats.loopAction, "none");
+  assert.equal(data.tool_choice, undefined);
+});
+
+test("read-thrash breaker resets after an edit or execute call", () => {
+  const msgs = [{ role: "user", content: "Fix bug" }];
+  const push = (id, name, args, out) => {
+    msgs.push({ role: "assistant", content: "", tool_calls: [{ id, function: { name, arguments: JSON.stringify(args) } }] });
+    msgs.push({ role: "tool", tool_call_id: id, content: out });
+  };
+  push("1", "read", { filePath: "a.py" }, "v1");
+  push("2", "read", { filePath: "a.py", offset: 10, limit: 50 }, "v1 slice");
+  push("3", "read", { filePath: "a.py", offset: 20, limit: 40 }, "v1 slice2");
+  push("4", "edit", { filePath: "a.py" }, "edited ok");
+  push("5", "read", { filePath: "a.py", offset: 10, limit: 50 }, "v2 slice");
+  push("6", "read", { filePath: "a.py", offset: 20, limit: 40 }, "v2 slice2");
+
+  const { data, stats } = optimizePayload({ tools: [{ type: "function", function: { name: "read" } }], messages: msgs });
+  assert.equal(stats.loopAction, "none");
+  assert.equal(data.tool_choice, undefined);
+});
+
+test("read-thrash breaker nudges at 4x overlapping re-reads and hard-breaks at 8x", () => {
+  const makeThrash = (count) => {
+    const msgs = [{ role: "user", content: "Debug" }];
+    // First full read of two files, then overlapping re-reads alternating between them
+    const calls = [
+      ["read", { filePath: "a.py" }],
+      ["read", { filePath: "b.py" }]
+    ];
+    for (let i = 0; i < count; i++) {
+      const f = i % 2 === 0 ? "a.py" : "b.py";
+      calls.push(["read", { filePath: f, offset: 10 + i * 3, limit: 60 }]);
+    }
+    calls.forEach(([name, args], idx) => {
+      msgs.push({ role: "assistant", content: "", tool_calls: [{ id: `t_${idx}`, function: { name, arguments: JSON.stringify(args) } }] });
+      msgs.push({ role: "tool", tool_call_id: `t_${idx}`, content: `content_${idx}` });
+    });
+    return { tools: [{ type: "function", function: { name: "read" } }], messages: msgs };
+  };
+
+  const soft = optimizePayload(makeThrash(4));
+  assert.equal(soft.stats.loopAction, "soft_pivot");
+  assert.equal(soft.stats.loopKind, "read_thrash");
+  assert.equal(soft.data.tool_choice, undefined);
+  assert.match(soft.data.messages[soft.data.messages.length - 1].content, /\[LLMDIET LOOP-BREAKER\]/);
+
+  const hard = optimizePayload(makeThrash(8));
+  assert.equal(hard.stats.loopAction, "hard_break");
+  assert.equal(hard.stats.loopKind, "read_thrash");
+  assert.equal(hard.data.tool_choice, "none");
+  assert.match(hard.data.messages[hard.data.messages.length - 1].content, /\[LLMDIET CIRCUIT-BREAKER\]/);
+});

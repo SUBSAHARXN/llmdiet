@@ -31,7 +31,9 @@ export const DEFAULT_OPTIONS = {
   stripImages: false,
   loopBreaker: true,
   loopSoft: 3,
-  loopHard: 6
+  loopHard: 6,
+  readThrashSoft: 4,
+  readThrashHard: 8
 };
 
 function computeStaleIndices(indices, keepRecent, batchSize) {
@@ -98,6 +100,85 @@ function normalizeVolatile(text) {
     .replace(/\s+/g, " ")
     .slice(0, 200)
     .trim();
+}
+
+const READ_TOOL_RE = /^(read|read_file|view_file|cat|open_file|file_read|fs_read)$/i;
+const SEARCH_ONLY_TOOL_RE = /^(grep|glob|find|search|list|list_dir|ls|find_by_name|grep_search)$/i;
+
+function parseReadCall(name, rawArgs) {
+  if (!READ_TOOL_RE.test(name)) return null;
+  let obj;
+  try {
+    obj = JSON.parse(rawArgs || "{}");
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const rawPath = obj.filePath || obj.path || obj.file || obj.filename || obj.target || "";
+  if (!rawPath || typeof rawPath !== "string") return null;
+  const normPath = rawPath.replace(/\\/g, "/").toLowerCase().trim();
+
+  const off = Number(obj.offset ?? obj.startLine ?? obj.StartLine ?? obj.start_line);
+  const lim = Number(obj.limit);
+  const endL = Number(obj.endLine ?? obj.EndLine ?? obj.end_line);
+
+  let start = Number.isFinite(off) && off > 0 ? off : 1;
+  let end = Infinity;
+  if (Number.isFinite(endL) && endL >= start) {
+    end = endL;
+  } else if (Number.isFinite(lim) && lim > 0) {
+    end = start + lim - 1;
+  }
+  return { path: normPath, start, end };
+}
+
+function rangesOverlapMeaningfully(a, b) {
+  const overlapStart = Math.max(a.start, b.start);
+  const overlapEnd = Math.min(a.end, b.end);
+  if (overlapEnd < overlapStart) return false;
+  if (!Number.isFinite(a.end) || !Number.isFinite(b.end)) return true;
+  const overlapLines = overlapEnd - overlapStart + 1;
+  const newSpan = Math.max(1, a.end - a.start + 1);
+  return overlapLines >= 5 || overlapLines / newSpan >= 0.25;
+}
+
+/**
+ * Detects read-thrash loops: repeatedly re-reading overlapping line ranges
+ * of the same unchanged file(s) with zero edits/writes/commands in between.
+ * Non-overlapping pagination (1-100, 101-200) is allowed, and any mutating/exec
+ * tool call resets the tracker completely.
+ */
+export function detectReadThrashLoop(messages) {
+  const seenByFile = new Map();
+  let redundantReads = 0;
+  let hotFile = null;
+
+  for (const m of messages) {
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue;
+    for (const tc of m.tool_calls) {
+      const name = tc?.function?.name || tc?.name || "";
+      const args = String(tc?.function?.arguments || "").trim();
+      if (!name) continue;
+
+      const parsed = parseReadCall(name, args);
+      if (parsed) {
+        const ranges = seenByFile.get(parsed.path) || [];
+        const overlaps = ranges.some((r) => rangesOverlapMeaningfully(parsed, r));
+        if (overlaps) {
+          redundantReads++;
+          hotFile = parsed.path;
+        }
+        ranges.push({ start: parsed.start, end: parsed.end });
+        seenByFile.set(parsed.path, ranges);
+      } else if (!SEARCH_ONLY_TOOL_RE.test(name)) {
+        // Any edit, write, bash, execute, or other state-changing tool resets thrash counter
+        seenByFile.clear();
+        redundantReads = 0;
+        hotFile = null;
+      }
+    }
+  }
+  return { streak: redundantReads, file: hotFile };
 }
 
 /**
@@ -262,31 +343,66 @@ export function optimizePayload(data, userOpts = {}) {
       }
     }
 
-    // Run both error-signature and silent repeat-call loop detection BEFORE pruning
-    if (opts.loopBreaker && rawToolTexts.length >= opts.loopSoft) {
+    // Run error-signature, silent repeat-call, and read-thrash loop detection BEFORE pruning
+    if (opts.loopBreaker && rawToolTexts.length >= Math.min(opts.loopSoft, opts.readThrashSoft)) {
       const errLoop = detectErrorLoop(rawToolTexts);
       const repLoop = detectRepeatCallLoop(msgs);
-      const isRepeat = repLoop.streak > errLoop.streak;
-      const streak = Math.max(errLoop.streak, repLoop.streak);
-      const kind = isRepeat ? "identical tool call" : "identical failure";
-      stats.loopStreak = streak;
-      stats.loopKind = isRepeat ? "repeat_call" : "error";
+      const readLoop = detectReadThrashLoop(msgs);
 
-      if (streak >= opts.loopHard) {
+      const errHard = errLoop.streak >= opts.loopHard;
+      const repHard = repLoop.streak >= opts.loopHard;
+      const readHard = readLoop.streak >= opts.readThrashHard;
+      const errSoft = errLoop.streak >= opts.loopSoft;
+      const repSoft = repLoop.streak >= opts.loopSoft;
+      const readSoft = readLoop.streak >= opts.readThrashSoft;
+
+      if (errHard || repHard || readHard) {
         stats.loopAction = "hard_break";
         if (Array.isArray(data.tools) && data.tools.length > 0) {
           data.tool_choice = "none";
         }
-        appendSystemOrUserNudge(
-          msgs,
-          `[LLMDIET CIRCUIT-BREAKER]: ${kind} repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocker, and (3) what human input or strategy change is needed, then stop.`
-        );
-      } else if (streak >= opts.loopSoft) {
+        if (readHard && !errHard && !repHard) {
+          stats.loopStreak = readLoop.streak;
+          stats.loopKind = "read_thrash";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET CIRCUIT-BREAKER]: Re-read overlapping lines of unchanged file(s) ${readLoop.streak}x without any edit or command. Tools are paused for this turn to stop a read-thrash loop. Summarize (1) what you know from the code, (2) the exact change or test needed next, and (3) any blocker for the user.`
+          );
+        } else {
+          const isRepeat = repLoop.streak > errLoop.streak;
+          const streak = Math.max(errLoop.streak, repLoop.streak);
+          const kind = isRepeat ? "identical tool call" : "identical failure";
+          stats.loopStreak = streak;
+          stats.loopKind = isRepeat ? "repeat_call" : "error";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET CIRCUIT-BREAKER]: ${kind} repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocker, and (3) what human input or strategy change is needed, then stop.`
+          );
+        }
+      } else if (errSoft || repSoft || readSoft) {
         stats.loopAction = "soft_pivot";
-        appendSystemOrUserNudge(
-          msgs,
-          `[LLMDIET LOOP-BREAKER]: Same ${kind} repeated ${streak}x in a row. Stop repeating the exact same action. Diagnose why you are repeating it and pivot to a different step or report status to the user.`
-        );
+        if (readSoft && !errSoft && !repSoft) {
+          stats.loopStreak = readLoop.streak;
+          stats.loopKind = "read_thrash";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET LOOP-BREAKER]: Re-read overlapping lines of unchanged file(s) ${readLoop.streak}x without editing or running a command. Stop re-reading — you already have the code. Make an edit, run a test, or report status to the user.`
+          );
+        } else {
+          const isRepeat = repLoop.streak > errLoop.streak;
+          const streak = Math.max(errLoop.streak, repLoop.streak);
+          const kind = isRepeat ? "identical tool call" : "identical failure";
+          stats.loopStreak = streak;
+          stats.loopKind = isRepeat ? "repeat_call" : "error";
+          appendSystemOrUserNudge(
+            msgs,
+            `[LLMDIET LOOP-BREAKER]: Same ${kind} repeated ${streak}x in a row. Stop repeating the exact same action. Diagnose why you are repeating it and pivot to a different step or report status to the user.`
+          );
+        }
+      } else {
+        const isRepeat = repLoop.streak > errLoop.streak;
+        stats.loopStreak = Math.max(errLoop.streak, repLoop.streak);
+        stats.loopKind = isRepeat ? "repeat_call" : "error";
       }
     }
 
