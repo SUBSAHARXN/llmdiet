@@ -37,6 +37,12 @@ function pruneText(text, minPruneChars) {
   return { text: out, savedChars: Math.max(0, text.length - out.length), pruned: true };
 }
 
+export const REMINDERS = {
+  off: "",
+  caveman: "[llmdiet: reply terse Caveman English, no filler]",
+  wenyan: "[llmdiet: think briefly in Classical Chinese; reply terse Caveman English]"
+};
+
 function injectDirective(messages, mode) {
   const directive = DIRECTIVES[mode];
   if (!directive) return;
@@ -44,15 +50,32 @@ function injectDirective(messages, mode) {
   if (messages[0]?.role === "system") {
     const sys = messages[0].content;
     if (typeof sys === "string" && !sys.includes("[LLMDIET PROTOCOL]")) {
-      messages[0].content = `${directive}\n\n${sys}`;
+      messages[0].content = `${sys}\n\n${directive}`;
     } else if (Array.isArray(sys)) {
       const hasIt = sys.some((p) => typeof p?.text === "string" && p.text.includes("[LLMDIET PROTOCOL]"));
       if (!hasIt) {
-        messages[0].content = [{ type: "text", text: directive }, ...sys];
+        messages[0].content = [...sys, { type: "text", text: directive }];
       }
     }
   } else {
     messages.unshift({ role: "system", content: directive });
+  }
+
+  // Append a tiny recency nudge on the latest user turn to prevent long-context drift
+  const nudge = REMINDERS[mode];
+  if (nudge) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m?.role === "user") {
+        if (typeof m.content === "string" && !m.content.includes("[llmdiet:")) {
+          m.content = `${m.content}\n\n${nudge}`;
+        } else if (Array.isArray(m.content)) {
+          const has = m.content.some((p) => typeof p?.text === "string" && p.text.includes("[llmdiet:"));
+          if (!has) m.content = [...m.content, { type: "text", text: `\n${nudge}` }];
+        }
+        break;
+      }
+    }
   }
 }
 
