@@ -229,3 +229,21 @@ test("repeat-call breaker ignores legitimate repeated tool calls with different 
   assert.equal(stats.loopAction, "none");
   assert.equal(data.tool_choice, undefined);
 });
+
+test("stripImages replaces image_url parts with text stub for vision-off servers", () => {
+  const payload = {
+    messages: [
+      {
+        role: "tool",
+        content: [
+          { type: "text", text: "Screenshot captured:" },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(2000) } }
+        ]
+      }
+    ]
+  };
+  const { data, stats } = optimizePayload(payload, { stripImages: true });
+  assert.equal(stats.strippedImages, 1);
+  assert.equal(data.messages[0].content[1].type, "text");
+  assert.match(data.messages[0].content[1].text, /image omitted/);
+});

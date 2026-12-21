@@ -35,6 +35,7 @@ export function createProxyServer(config = {}) {
     minPruneChars: config.minPruneChars ?? DEFAULT_OPTIONS.minPruneChars,
     mode: config.mode ?? DEFAULT_OPTIONS.mode,
     stripReasoning: config.stripReasoning ?? DEFAULT_OPTIONS.stripReasoning,
+    stripImages: config.stripImages ?? DEFAULT_OPTIONS.stripImages,
     loopBreaker: config.loopBreaker ?? DEFAULT_OPTIONS.loopBreaker,
     loopSoft: config.loopSoft ?? DEFAULT_OPTIONS.loopSoft,
     loopHard: config.loopHard ?? DEFAULT_OPTIONS.loopHard
@@ -66,6 +67,7 @@ export function createProxyServer(config = {}) {
           if (stats.prunedTools) parts.push(`pruned ${stats.prunedTools} old tool${stats.prunedTools > 1 ? "s" : ""}`);
           if (stats.truncatedTools) parts.push(`truncated ${stats.truncatedTools}`);
           if (stats.strippedReasoning) parts.push(`stripped ${stats.strippedReasoning} reasoning`);
+          if (stats.strippedImages) parts.push(`stripped ${stats.strippedImages} image${stats.strippedImages > 1 ? "s" : ""}`);
           if (stats.loopAction === "soft_pivot") parts.push(`LOOP-BREAKER soft pivot (${stats.loopStreak}x ${stats.loopKind === "repeat_call" ? "repeat call" : "same error"})`);
           if (stats.loopAction === "hard_break") parts.push(`CIRCUIT-BREAKER tripped (${stats.loopStreak}x ${stats.loopKind === "repeat_call" ? "repeat call" : "same error"} -> tools paused)`);
           console.log(

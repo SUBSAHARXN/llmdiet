@@ -28,6 +28,7 @@ export const DEFAULT_OPTIONS = {
   minPruneChars: 200,
   mode: "off",
   stripReasoning: true,
+  stripImages: false,
   loopBreaker: true,
   loopSoft: 3,
   loopHard: 6
@@ -236,6 +237,7 @@ export function optimizePayload(data, userOpts = {}) {
     prunedTools: 0,
     truncatedTools: 0,
     strippedReasoning: 0,
+    strippedImages: 0,
     loopStreak: 0,
     loopAction: "none" // "none" | "soft_pivot" | "hard_break"
   };
@@ -298,6 +300,18 @@ export function optimizePayload(data, userOpts = {}) {
         stats.savedChars += m.reasoning_content.length;
         stats.strippedReasoning++;
         delete m.reasoning_content;
+      }
+
+      if (opts.stripImages && Array.isArray(m.content)) {
+        m.content = m.content.map((part) => {
+          if (part && (part.type === "image_url" || part.type === "input_image" || part.type === "image")) {
+            const rawLen = JSON.stringify(part).length;
+            stats.savedChars += rawLen;
+            stats.strippedImages++;
+            return { type: "text", text: "[llmdiet: image omitted — server running with vision off; inspect text/DOM/logs instead]" };
+          }
+          return part;
+        });
       }
 
       if (m.role !== "tool") continue;

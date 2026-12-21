@@ -19,6 +19,7 @@ Options:
   -m, --max-tool-chars <n>       Truncate single tool output over N chars; 0 disables (default: 3000)
       --mode <off|caveman|wenyan> Optional system prompt compression mode (default: off)
       --no-strip-reasoning       Keep historical reasoning_content fields
+      --strip-images             Replace image_url blocks with text stub (for --vision off servers)
       --no-loop-breaker          Disable error-signature doom-loop circuit breaker
       --loop-soft <n>            Consecutive identical errors before pivot nudge (default: 3)
       --loop-hard <n>            Consecutive identical errors before pausing tools (default: 6)
@@ -41,6 +42,7 @@ function parseArgs(argv) {
     maxToolChars: 3000,
     mode: "off",
     stripReasoning: true,
+    stripImages: false,
     loopBreaker: true,
     loopSoft: 3,
     loopHard: 6,
@@ -102,6 +104,9 @@ function parseArgs(argv) {
       case "--no-strip-reasoning":
         cfg.stripReasoning = false;
         break;
+      case "--strip-images":
+        cfg.stripImages = true;
+        break;
       case "--no-loop-breaker":
         cfg.loopBreaker = false;
         break;
@@ -135,9 +140,11 @@ server.listen(cfg.listen, cfg.host, () => {
   );
 });
 
-process.on("SIGINT", () => {
+function shutdown() {
+  if (typeof server.closeAllConnections === "function") server.closeAllConnections();
   server.close(() => process.exit(0));
-});
-process.on("SIGTERM", () => {
-  server.close(() => process.exit(0));
-});
+  setTimeout(() => process.exit(0), 200).unref();
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
