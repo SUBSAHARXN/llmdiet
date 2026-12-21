@@ -23,6 +23,7 @@ export const REMINDERS = {
 
 export const DEFAULT_OPTIONS = {
   keepRecentTools: 4,
+  pruneBatch: 4,
   maxToolChars: 3000,
   minPruneChars: 200,
   mode: "off",
@@ -31,6 +32,14 @@ export const DEFAULT_OPTIONS = {
   loopSoft: 3,
   loopHard: 6
 };
+
+function computeStaleIndices(indices, keepRecent, batchSize) {
+  if (!keepRecent || indices.length <= keepRecent) return new Set();
+  const excess = indices.length - keepRecent;
+  const b = Math.max(1, batchSize || 1);
+  const pruneCount = Math.floor(excess / b) * b;
+  return pruneCount > 0 ? new Set(indices.slice(0, pruneCount)) : new Set();
+}
 
 const ERROR_RE =
   /\b([a-z]*error|exception|traceback|failed|failure|fatal|panic|enoent|econnrefused|timeout|timed out|cannot query field|unknown type|invalid value|rejected)\b|"errors"\s*:\s*\[|exit code\s+[1-9]/i;
@@ -217,10 +226,7 @@ export function optimizePayload(data, userOpts = {}) {
       }
     }
 
-    const staleSet =
-      opts.keepRecentTools > 0 && toolIndices.length > opts.keepRecentTools
-        ? new Set(toolIndices.slice(0, toolIndices.length - opts.keepRecentTools))
-        : new Set();
+    const staleSet = computeStaleIndices(toolIndices, opts.keepRecentTools, opts.pruneBatch);
 
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
@@ -308,10 +314,7 @@ export function optimizePayload(data, userOpts = {}) {
       }
     }
 
-    const staleSet =
-      opts.keepRecentTools > 0 && outIndices.length > opts.keepRecentTools
-        ? new Set(outIndices.slice(0, outIndices.length - opts.keepRecentTools))
-        : new Set();
+    const staleSet = computeStaleIndices(outIndices, opts.keepRecentTools, opts.pruneBatch);
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];

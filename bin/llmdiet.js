@@ -15,6 +15,7 @@ Options:
   -H, --host <addr>              Bind address (default: 127.0.0.1)
   -u, --upstream <url>           Upstream LLM server URL (default: http://127.0.0.1:8080)
   -k, --keep-recent-tools <n>    Keep last N tool outputs in full; 0 disables pruning (default: 4)
+  -b, --prune-batch <n>          Prune old tools in chunks of N to preserve KV cache (default: 4)
   -m, --max-tool-chars <n>       Truncate single tool output over N chars; 0 disables (default: 3000)
       --mode <off|caveman|wenyan> Optional system prompt compression mode (default: off)
       --no-strip-reasoning       Keep historical reasoning_content fields
@@ -36,6 +37,7 @@ function parseArgs(argv) {
     host: "127.0.0.1",
     upstream: "http://127.0.0.1:8080",
     keepRecentTools: 4,
+    pruneBatch: 4,
     maxToolChars: 3000,
     mode: "off",
     stripReasoning: true,
@@ -79,6 +81,10 @@ function parseArgs(argv) {
       case "-k":
       case "--keep-recent-tools":
         cfg.keepRecentTools = Number(next());
+        break;
+      case "-b":
+      case "--prune-batch":
+        cfg.pruneBatch = Number(next());
         break;
       case "-m":
       case "--max-tool-chars":
@@ -125,7 +131,7 @@ server.listen(cfg.listen, cfg.host, () => {
     `llmdiet v${pkg.version} listening on http://${cfg.host}:${cfg.listen}/v1 -> ${cfg.upstream}`
   );
   console.log(
-    `  keep-recent-tools=${cfg.keepRecentTools} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
+    `  keep-recent-tools=${cfg.keepRecentTools} (batch=${cfg.pruneBatch}) | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
   );
 });
 

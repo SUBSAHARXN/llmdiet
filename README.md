@@ -47,6 +47,7 @@ Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP
 | `-H, --host <addr>` | `127.0.0.1` | Bind address |
 | `-u, --upstream <url>` | `http://127.0.0.1:8080` | Upstream LLM server (`http://` or `https://`) |
 | `-k, --keep-recent-tools <n>` | `4` | Keep last N tool results intact (`0` disables pruning) |
+| `-b, --prune-batch <n>` | `4` | Prune old tools in batches of N so 3 of 4 turns keep 99% KV cache |
 | `-m, --max-tool-chars <n>` | `3000` | Head+tail cap per tool output (`0` disables truncation) |
 | `--mode <off\|caveman\|wenyan>` | `off` | Optional prompt compression directive |
 | `--no-strip-reasoning` | off | Keep historical `reasoning_content` fields |

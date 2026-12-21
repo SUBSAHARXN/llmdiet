@@ -30,6 +30,7 @@ export function createProxyServer(config = {}) {
   const quiet = Boolean(config.quiet);
   const optConfig = {
     keepRecentTools: config.keepRecentTools ?? DEFAULT_OPTIONS.keepRecentTools,
+    pruneBatch: config.pruneBatch ?? DEFAULT_OPTIONS.pruneBatch,
     maxToolChars: config.maxToolChars ?? DEFAULT_OPTIONS.maxToolChars,
     minPruneChars: config.minPruneChars ?? DEFAULT_OPTIONS.minPruneChars,
     mode: config.mode ?? DEFAULT_OPTIONS.mode,

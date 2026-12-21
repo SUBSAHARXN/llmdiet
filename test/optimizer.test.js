@@ -16,7 +16,7 @@ test("prunes stale tool outputs beyond keepRecentTools and keeps newest intact",
     ]
   };
 
-  const { data, stats } = optimizePayload(payload, { keepRecentTools: 4, maxToolChars: 3000 });
+  const { data, stats } = optimizePayload(payload, { keepRecentTools: 4, pruneBatch: 1, maxToolChars: 3000 });
   assert.match(data.messages[1].content, /^\[llmdiet pruned older tool output: 600 chars\]$/);
   assert.equal(data.messages[2].content, "B".repeat(600));
   assert.equal(data.messages[5].content, "E".repeat(600));
@@ -65,7 +65,7 @@ test("supports /v1/responses input array pruning", () => {
     ]
   };
 
-  const { data, stats } = optimizePayload(payload, { keepRecentTools: 2 });
+  const { data, stats } = optimizePayload(payload, { keepRecentTools: 2, pruneBatch: 1 });
   assert.match(data.input[0].output, /llmdiet pruned/);
   assert.equal(data.input[1].output, "2".repeat(500));
   assert.equal(stats.prunedTools, 1);
@@ -90,6 +90,7 @@ test("proxy forwards optimized payload and streams SSE response end-to-end", asy
   const proxy = createProxyServer({
     upstream: `http://127.0.0.1:${upPort}`,
     keepRecentTools: 1,
+    pruneBatch: 1,
     maxToolChars: 3000,
     quiet: true
   });
@@ -175,4 +176,25 @@ test("loop breaker trips hard circuit breaker at 6x identical errors and pauses 
   assert.equal(stats.loopStreak, 6);
   assert.equal(data.tool_choice, "none");
   assert.match(data.messages[data.messages.length - 1].content, /\[LLMDIET CIRCUIT-BREAKER\]/);
+});
+
+test("batch pruning preserves KV cache prefix across 3 of 4 turns", () => {
+  const makeTools = (n) =>
+    Array.from({ length: n }, (_, i) => ({ role: "tool", content: `TOOL_${i}_` + "x".repeat(400) }));
+
+  // With keepRecent=4, pruneBatch=4: N=8,9,10,11 all prune exact same first 4 tools -> stable prefix!
+  const r8 = optimizePayload({ messages: makeTools(8) }, { keepRecentTools: 4, pruneBatch: 4 });
+  const r9 = optimizePayload({ messages: makeTools(9) }, { keepRecentTools: 4, pruneBatch: 4 });
+  const r10 = optimizePayload({ messages: makeTools(10) }, { keepRecentTools: 4, pruneBatch: 4 });
+  const r11 = optimizePayload({ messages: makeTools(11) }, { keepRecentTools: 4, pruneBatch: 4 });
+  const r12 = optimizePayload({ messages: makeTools(12) }, { keepRecentTools: 4, pruneBatch: 4 });
+
+  assert.equal(r8.stats.prunedTools, 4);
+  assert.equal(r9.stats.prunedTools, 4);
+  assert.equal(r10.stats.prunedTools, 4);
+  assert.equal(r11.stats.prunedTools, 4);
+  assert.equal(r12.stats.prunedTools, 8);
+  // Exact prefix of first 8 messages stays bit-for-bit identical across turns 8..11
+  assert.deepEqual(r9.data.messages.slice(0, 8), r8.data.messages.slice(0, 8));
+  assert.deepEqual(r11.data.messages.slice(0, 8), r8.data.messages.slice(0, 8));
 });
