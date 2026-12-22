@@ -8,7 +8,7 @@ export const DIRECTIVES = {
   ].join("\n"),
   wenyan: [
     "[LLMDIET PROTOCOL]",
-    "- Think internally in ultra-terse Classical Chinese (文言文) to minimize reasoning tokens.",
+    "- 思考規範：內部推理（reasoning / think）須用極簡文言文以省 token（例：「查行首，缺引號，即改之」）；程式碼、變數名、路徑保原文。",
     "- Output terse English (Caveman Mode): drop articles (a/an/the), filler, pleasantries, hedging.",
     "- Keep exact technical terms, code, JSON, file paths, and numbers untouched.",
     "- When calling tools, emit ONLY the tool call with zero prose."
@@ -18,7 +18,7 @@ export const DIRECTIVES = {
 export const REMINDERS = {
   off: "",
   caveman: "[llmdiet: reply terse Caveman English, no filler]",
-  wenyan: "[llmdiet: think briefly in Classical Chinese; reply terse Caveman English]"
+  wenyan: "[llmdiet: 內部思考須用極簡文言文；對外答覆用極簡英文]"
 };
 
 export const DEFAULT_OPTIONS = {
@@ -293,6 +293,8 @@ function injectDirective(messages, mode) {
 
   const nudge = REMINDERS[mode];
   if (nudge) {
+    // Only attach to the latest user message (never tool messages) so
+    // tool-loop turns keep 90%+ KV-cache prefix hits.
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (m?.role === "user") {
@@ -470,15 +472,40 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
       }
     }
 
-    // Run all 5 loop detectors BEFORE pruning:
-    // 1. action-error, 2. identical repeat, 3. read-thrash, 4. ping-pong cycles, 5. cross-compaction memory
-    if (opts.loopBreaker) {
-      const errLoop = rawToolTexts.length >= opts.loopSoft ? detectErrorLoop(rawToolTexts) : { streak: 0 };
-      const repLoop = rawToolTexts.length >= opts.loopSoft ? detectRepeatCallLoop(msgs) : { streak: 0 };
-      const inReqRead = detectReadThrashLoop(msgs);
-      const memRead = updateSessionReadThrash(sessionMemory, msgs);
+    // Run all 5 loop detectors BEFORE pruning, scoped to the current user turn
+    // so human intervention immediately unlocks tools after a circuit-breaker trip.
+    const lastUserIdx = (() => {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i]?.role === "user") return i;
+      }
+      return -1;
+    })();
+    const isFreshUserTurn = lastUserIdx === msgs.length - 1;
+    if (isFreshUserTurn && sessionMemory) {
+      sessionMemory.rangesByFile.clear();
+      sessionMemory.redundantReads = 0;
+      sessionMemory.hotFile = null;
+    }
+
+    if (opts.loopBreaker && !isFreshUserTurn) {
+      const turnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
+      const turnToolTexts = [];
+      for (let i = Math.max(0, lastUserIdx + 1); i < msgs.length; i++) {
+        if (msgs[i]?.role === "tool") {
+          const c = msgs[i].content;
+          if (typeof c === "string") turnToolTexts.push(c);
+          else if (Array.isArray(c)) {
+            turnToolTexts.push(c.filter((p) => p?.type === "text").map((p) => p.text).join("\n"));
+          }
+        }
+      }
+
+      const errLoop = turnToolTexts.length >= opts.loopSoft ? detectErrorLoop(turnToolTexts) : { streak: 0 };
+      const repLoop = turnToolTexts.length >= opts.loopSoft ? detectRepeatCallLoop(turnMsgs) : { streak: 0 };
+      const inReqRead = detectReadThrashLoop(turnMsgs);
+      const memRead = updateSessionReadThrash(sessionMemory, turnMsgs);
       const readLoop = memRead.streak >= inReqRead.streak ? memRead : inReqRead;
-      const ppLoop = detectPingPongLoop(msgs);
+      const ppLoop = detectPingPongLoop(turnMsgs);
 
       const errHard = errLoop.streak >= opts.loopHard;
       const repHard = repLoop.streak >= opts.loopHard;
@@ -639,8 +666,22 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
       }
     }
 
-    if (opts.loopBreaker && rawOutTexts.length >= opts.loopSoft) {
-      const { streak } = detectErrorLoop(rawOutTexts);
+    const lastUserItemIdx = (() => {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i]?.role === "user") return i;
+      }
+      return -1;
+    })();
+    const isFreshUserItem = lastUserItemIdx === items.length - 1;
+    const turnOutTexts = [];
+    for (let i = Math.max(0, lastUserItemIdx + 1); i < items.length; i++) {
+      if (items[i]?.type === "function_call_output" && typeof items[i].output === "string") {
+        turnOutTexts.push(items[i].output);
+      }
+    }
+
+    if (opts.loopBreaker && !isFreshUserItem && turnOutTexts.length >= opts.loopSoft) {
+      const { streak } = detectErrorLoop(turnOutTexts);
       stats.loopStreak = streak;
       if (streak >= opts.loopHard) {
         stats.loopAction = "hard_break";

@@ -1,6 +1,6 @@
 {
   "name": "llmdiet",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Zero-dependency local LLM proxy that prunes stale tool outputs, truncates oversized payloads, and strips old reasoning tokens to keep 16K-32K coding agents fast.",
   "type": "module",
   "bin": {

@@ -389,3 +389,51 @@ test("cross-compaction sessionMemory catches read-thrash even after client wipes
   assert.equal(r3.stats.loopAction, "none");
   assert.equal(mem.redundantReads, 0);
 });
+
+test("circuit-breaker unlocks immediately when user replies (no permanent tool_choice=none deadlock)", () => {
+  const mem = createSessionMemory();
+  const msgs = [{ role: "user", content: "Inspect main.c" }];
+  // Trigger hard read-thrash (1 initial + 8 overlapping re-reads)
+  for (let i = 0; i < 9; i++) {
+    msgs.push({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: `rt_${i}`, function: { name: "read", arguments: JSON.stringify({ filePath: "main.c", offset: 1 + i, limit: 50 }) } }]
+    });
+    msgs.push({ role: "tool", tool_call_id: `rt_${i}`, content: `chunk_${i}` });
+  }
+
+  const tripped = optimizePayload({
+    tools: [{ type: "function", function: { name: "edit" } }],
+    messages: structuredClone(msgs)
+  }, {}, mem);
+  assert.equal(tripped.stats.loopAction, "hard_break");
+  assert.equal(tripped.data.tool_choice, "none");
+
+  // Model outputs summary, then user replies telling it to proceed
+  const nextMsgs = [
+    ...structuredClone(msgs),
+    { role: "assistant", content: "Summary of what I found..." },
+    { role: "user", content: "Go ahead and edit main.c now." }
+  ];
+  const unlocked = optimizePayload({
+    tools: [{ type: "function", function: { name: "edit" } }],
+    messages: nextMsgs
+  }, {}, mem);
+  assert.equal(unlocked.stats.loopAction, "none");
+  assert.notEqual(unlocked.data.tool_choice, "none");
+  assert.equal(mem.redundantReads, 0);
+
+  // Even after 1 normal read in the new turn, old pre-reply reads must NOT re-trip breaker
+  const afterOneRead = [
+    ...nextMsgs,
+    { role: "assistant", content: "", tool_calls: [{ id: "new_1", function: { name: "read", arguments: JSON.stringify({ filePath: "main.c", offset: 1, limit: 50 }) } }] },
+    { role: "tool", tool_call_id: "new_1", content: "fresh_read" }
+  ];
+  const stillUnlocked = optimizePayload({
+    tools: [{ type: "function", function: { name: "edit" } }],
+    messages: afterOneRead
+  }, {}, mem);
+  assert.equal(stillUnlocked.stats.loopAction, "none");
+  assert.notEqual(stillUnlocked.data.tool_choice, "none");
+});
