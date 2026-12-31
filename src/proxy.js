@@ -2,11 +2,18 @@ import http from "node:http";
 import https from "node:https";
 import { optimizePayload, createSessionMemory, DEFAULT_OPTIONS } from "./optimizer.js";
 
-const OPTIMIZABLE_PATHS = ["/v1/chat/completions", "/v1/responses", "/chat/completions"];
+const OPTIMIZABLE_PATHS = [
+  "/v1/chat/completions",
+  "/v1/responses",
+  "/chat/completions",
+  "/v1/messages",
+  "/messages"
+];
 
 function isOptimizable(method, urlPath) {
   if (method !== "POST" || !urlPath) return false;
   const clean = urlPath.split("?")[0];
+  if (clean.endsWith(":generateContent") || clean.endsWith(":streamGenerateContent")) return true;
   return OPTIMIZABLE_PATHS.some((p) => clean === p || clean.endsWith(p));
 }
 

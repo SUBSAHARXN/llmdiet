@@ -50,7 +50,7 @@ Point your client's OpenAI-compatible base URL at `http://127.0.0.1:8081/v1` ins
 | `llmdiet v0.3.0` (`--mode wenyan`) | 15,551 | 2,759 | 863 | 66.4% | 100.4 s | 3/3 |
 | `llmdiet v0.3.0` (`--mode wenyan -p 10000`) | 16,640 | 3,095 | 842 | 78.6% | 56.5 s | 3/3 |
 
-Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP and HTTPS upstreams. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
+Works with OpenAI `/v1/chat/completions`, OpenAI `/v1/responses`, Anthropic `/v1/messages` (Claude Code, preserving `cache_control` and current-turn thinking signatures), and Google Gemini `:generateContent` / `:streamGenerateContent` (preserving `thoughtSignature`), plus SSE streaming and both HTTP and HTTPS upstreams — with zero root CA certs or MITM setup. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
 
 ## CLI options
 
@@ -100,6 +100,18 @@ In `~/.config/opencode/opencode.json`:
 ```
 
 For Ollama, run `npx llmdiet -u http://127.0.0.1:11434`. For LM Studio, use `-u http://127.0.0.1:1234`.
+
+## Claude Code & Gemini CLI (zero MITM certs)
+
+```bash
+# Claude Code (Anthropic /v1/messages)
+npx llmdiet --listen 8081 --upstream https://api.anthropic.com -p 20000
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8081
+
+# Gemini CLI / SDK (Gemini :generateContent & :streamGenerateContent)
+npx llmdiet --listen 8082 --upstream https://generativelanguage.googleapis.com -p 20000
+export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8082
+```
 
 ## Tradeoffs to know
 

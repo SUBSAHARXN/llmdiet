@@ -255,11 +255,18 @@ export function estimatePayloadTokens(data) {
       for (const p of c) {
         if (typeof p === "string") chars += p.length;
         else if (p && typeof p.text === "string") chars += p.text.length;
+        else if (p && p.type === "tool_result") addContent(p.content);
+        else if (p && p.type === "tool_use" && p.input) chars += JSON.stringify(p.input).length;
+        else if (p && p.functionResponse?.response) chars += JSON.stringify(p.functionResponse.response).length;
+        else if (p && p.functionCall?.args) chars += JSON.stringify(p.functionCall.args).length;
         else if (p) chars += 120;
       }
     }
   };
   if (typeof data.instructions === "string") chars += data.instructions.length;
+  if (data.system) addContent(data.system);
+  const gemSys = data.systemInstruction || data.system_instruction;
+  if (gemSys?.parts) addContent(gemSys.parts);
   if (Array.isArray(data.tools)) chars += JSON.stringify(data.tools).length;
   if (Array.isArray(data.messages)) {
     for (const m of data.messages) {
@@ -274,6 +281,12 @@ export function estimatePayloadTokens(data) {
       addContent(item.content);
       if (typeof item.output === "string") chars += item.output.length;
       if (typeof item.arguments === "string") chars += item.arguments.length;
+    }
+  }
+  if (Array.isArray(data.contents)) {
+    for (const item of data.contents) {
+      if (!item || typeof item !== "object") continue;
+      addContent(item.parts);
     }
   }
   return Math.ceil(chars / 4);
@@ -665,8 +678,434 @@ function updateSessionReadThrash(memory, messages, now = Date.now()) {
   return { streak: memory.redundantReads, file: memory.hotFile };
 }
 
+function isAnthropicMessagesPayload(data) {
+  if (!Array.isArray(data.messages)) return false;
+  if (typeof data.system === "string" || Array.isArray(data.system)) return true;
+  for (const m of data.messages) {
+    if (!Array.isArray(m?.content)) continue;
+    for (const b of m.content) {
+      if (b && (b.type === "tool_result" || b.type === "tool_use" || b.type === "thinking" || b.type === "redacted_thinking")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function evaluateLoopBreakers(turnMsgs, turnToolTexts, opts, sessionMemory) {
+  const errLoop = turnToolTexts.length >= opts.loopSoft ? detectErrorLoop(turnToolTexts) : { streak: 0 };
+  const repLoop = turnToolTexts.length >= opts.loopSoft ? detectRepeatCallLoop(turnMsgs) : { streak: 0 };
+  const inReqRead = detectReadThrashLoop(turnMsgs);
+  const memRead = updateSessionReadThrash(sessionMemory, turnMsgs);
+  const readLoop = memRead.streak >= inReqRead.streak ? memRead : inReqRead;
+  const ppLoop = detectPingPongLoop(turnMsgs);
+
+  const errHard = errLoop.streak >= opts.loopHard;
+  const repHard = repLoop.streak >= opts.loopHard;
+  const readHard = readLoop.streak >= opts.readThrashHard;
+  const ppHard = ppLoop.cycles >= opts.pingPongHard;
+
+  const errSoft = errLoop.streak >= opts.loopSoft;
+  const repSoft = repLoop.streak >= opts.loopSoft;
+  const readSoft = readLoop.streak >= opts.readThrashSoft;
+  const ppSoft = ppLoop.cycles >= opts.pingPongSoft;
+
+  if (errHard || repHard || readHard || ppHard) {
+    if (ppHard && !errHard && !repHard) {
+      return {
+        action: "hard_break",
+        streak: ppLoop.cycles,
+        kind: "ping_pong",
+        nudge: `[LLMDIET CIRCUIT-BREAKER]: Detected ${ppLoop.cycles}x alternating period-${ppLoop.period} ping-pong loop. Tools are paused for this turn. Summarize (1) what is verified working, (2) why the oscillating steps aren't converging, and (3) what strategy change or human input is needed.`
+      };
+    }
+    if (readHard && !errHard && !repHard) {
+      return {
+        action: "hard_break",
+        streak: readLoop.streak,
+        kind: "read_thrash",
+        nudge: `[LLMDIET CIRCUIT-BREAKER]: Re-read overlapping lines of unchanged file(s) ${readLoop.streak}x without any edit or command. Tools are paused for this turn to stop a read-thrash loop. Summarize (1) what you know from the code, (2) the exact change or test needed next, and (3) any blocker for the user.`
+      };
+    }
+    const isRepeat = repLoop.streak > errLoop.streak;
+    const streak = Math.max(errLoop.streak, repLoop.streak);
+    const kindLabel = isRepeat ? "identical tool call" : "identical failure";
+    return {
+      action: "hard_break",
+      streak,
+      kind: isRepeat ? "repeat_call" : "error",
+      nudge: `[LLMDIET CIRCUIT-BREAKER]: ${kindLabel} repeated ${streak}x in a row. Tools are paused for this turn to stop a doom loop. Summarize (1) what is verified working, (2) the exact blocker, and (3) what human input or strategy change is needed, then stop.`
+    };
+  }
+
+  if (errSoft || repSoft || readSoft || ppSoft) {
+    if (ppSoft && !errSoft && !repSoft) {
+      return {
+        action: "soft_pivot",
+        streak: ppLoop.cycles,
+        kind: "ping_pong",
+        nudge: `[LLMDIET LOOP-BREAKER]: Alternating period-${ppLoop.period} cycle repeated ${ppLoop.cycles}x. Stop oscillating between the same actions — diagnose the root cause and pick a different approach or report status.`
+      };
+    }
+    if (readSoft && !errSoft && !repSoft) {
+      return {
+        action: "soft_pivot",
+        streak: readLoop.streak,
+        kind: "read_thrash",
+        nudge: `[LLMDIET LOOP-BREAKER]: Re-read overlapping lines of unchanged file(s) ${readLoop.streak}x without editing or running a command. Stop re-reading — you already have the code. Make an edit, run a test, or report status to the user.`
+      };
+    }
+    const isRepeat = repLoop.streak > errLoop.streak;
+    const streak = Math.max(errLoop.streak, repLoop.streak);
+    const kindLabel = isRepeat ? "identical tool call" : "identical failure";
+    return {
+      action: "soft_pivot",
+      streak,
+      kind: isRepeat ? "repeat_call" : "error",
+      nudge: `[LLMDIET LOOP-BREAKER]: Same ${kindLabel} repeated ${streak}x in a row. Stop repeating the exact same action. Diagnose why you are repeating it and pivot to a different step or report status to the user.`
+    };
+  }
+
+  const isRepeat = repLoop.streak > errLoop.streak;
+  return {
+    action: "none",
+    streak: Math.max(errLoop.streak, repLoop.streak),
+    kind: isRepeat ? "repeat_call" : "error",
+    nudge: null
+  };
+}
+
+function optimizeToolText(text, isStale, opts, stats) {
+  if (typeof text !== "string") return text;
+  if (isStale) {
+    const r = pruneText(text, opts.minPruneChars, opts.smartStubs, opts.stubMaxChars);
+    if (r.pruned) {
+      stats.savedChars += r.savedChars;
+      stats.prunedTools++;
+      return r.text;
+    }
+    return text;
+  }
+  let cur = text;
+  if (opts.foldLogs) {
+    const rf = foldToolOutput(cur);
+    if (rf.folded) {
+      cur = rf.text;
+      stats.savedChars += rf.savedChars;
+      stats.foldedTools++;
+    }
+  }
+  if (opts.maxToolChars > 0) {
+    const rt = truncateText(cur, opts.maxToolChars);
+    if (rt.truncated) {
+      cur = rt.text;
+      stats.savedChars += rt.savedChars;
+      stats.truncatedTools++;
+    }
+  }
+  return cur;
+}
+
+function optimizeAnthropicMessages(data, opts, stats, allowStalePrune, sessionMemory) {
+  const msgs = data.messages;
+  const directive = DIRECTIVES[opts.mode];
+  if (directive) {
+    if (!data.system) {
+      data.system = directive;
+    } else if (typeof data.system === "string") {
+      if (!data.system.includes("[LLMDIET PROTOCOL]")) {
+        data.system = `${data.system}\n\n${directive}`;
+      }
+    } else if (Array.isArray(data.system)) {
+      const has = data.system.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.includes("[LLMDIET PROTOCOL]"));
+      if (!has) {
+        data.system.push({ type: "text", text: directive });
+      }
+    }
+  }
+
+  const isHumanUser = (m) => {
+    if (m?.role !== "user") return false;
+    if (typeof m.content === "string") return true;
+    if (!Array.isArray(m.content)) return false;
+    return !m.content.some((b) => b?.type === "tool_result");
+  };
+  let lastHumanIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (isHumanUser(msgs[i])) {
+      lastHumanIdx = i;
+      break;
+    }
+  }
+  const isFreshHumanTurn = lastHumanIdx === msgs.length - 1;
+  if (isFreshHumanTurn && sessionMemory) {
+    sessionMemory.rangesByFile.clear();
+    sessionMemory.redundantReads = 0;
+    sessionMemory.hotFile = null;
+  }
+
+  if (opts.loopBreaker && !isFreshHumanTurn) {
+    const turnPseudo = [];
+    const turnToolTexts = [];
+    for (let i = Math.max(0, lastHumanIdx + 1); i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!Array.isArray(m?.content)) continue;
+      if (m.role === "assistant") {
+        const tcs = [];
+        for (const b of m.content) {
+          if (b?.type === "tool_use" && b.name) {
+            tcs.push({ id: b.id, function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) } });
+          }
+        }
+        if (tcs.length > 0) turnPseudo.push({ role: "assistant", tool_calls: tcs });
+      } else if (m.role === "user") {
+        for (const b of m.content) {
+          if (b?.type === "tool_result") {
+            const txt = typeof b.content === "string"
+              ? b.content
+              : Array.isArray(b.content)
+                ? b.content.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+                : "";
+            turnToolTexts.push(txt);
+            turnPseudo.push({ role: "tool", tool_call_id: b.tool_use_id, content: txt });
+          }
+        }
+      }
+    }
+    const loopRes = evaluateLoopBreakers(turnPseudo, turnToolTexts, opts, sessionMemory);
+    stats.loopAction = loopRes.action;
+    stats.loopStreak = loopRes.streak;
+    stats.loopKind = loopRes.kind;
+    if (loopRes.action === "hard_break" && Array.isArray(data.tools) && data.tools.length > 0) {
+      data.tool_choice = { type: "none" };
+    }
+    if (loopRes.nudge) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i]?.role === "user") {
+          const target = msgs[i];
+          if (typeof target.content === "string") {
+            target.content = [
+              { type: "text", text: target.content },
+              { type: "text", text: loopRes.nudge }
+            ];
+          } else if (Array.isArray(target.content)) {
+            target.content.push({ type: "text", text: loopRes.nudge });
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  const resultRefs = [];
+  for (let i = 0; i < msgs.length; i++) {
+    if (!Array.isArray(msgs[i]?.content)) continue;
+    for (let j = 0; j < msgs[i].content.length; j++) {
+      if (msgs[i].content[j]?.type === "tool_result") {
+        resultRefs.push(`${i}:${j}`);
+      }
+    }
+  }
+  const candidateStale = computeStaleIndices(resultRefs, opts.keepRecentTools, opts.pruneBatch);
+  const staleSet = allowStalePrune ? candidateStale : new Set();
+  if (!allowStalePrune && candidateStale.size > 0) stats.pruningDeferred = true;
+
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (!m || !Array.isArray(m.content)) continue;
+
+    // Strip historical thinking blocks strictly before last human turn (preserves current-turn thinking signatures)
+    if (opts.stripReasoning && m.role === "assistant" && i < lastHumanIdx) {
+      const kept = [];
+      for (const b of m.content) {
+        if (b?.type === "thinking" && typeof b.thinking === "string") {
+          stats.savedChars += b.thinking.length;
+          stats.strippedReasoning++;
+        } else {
+          kept.push(b);
+        }
+      }
+      if (kept.length > 0) m.content = kept;
+    }
+
+    for (let j = 0; j < m.content.length; j++) {
+      const b = m.content[j];
+      if (!b || typeof b !== "object") continue;
+
+      if (opts.stripImages && b.type === "image") {
+        stats.savedChars += JSON.stringify(b).length;
+        stats.strippedImages++;
+        m.content[j] = { type: "text", text: "[llmdiet: image omitted — server running with vision off; inspect text/DOM/logs instead]" };
+        continue;
+      }
+
+      if (b.type === "tool_result") {
+        const isStale = staleSet.has(`${i}:${j}`);
+        if (typeof b.content === "string") {
+          b.content = optimizeToolText(b.content, isStale, opts, stats);
+        } else if (Array.isArray(b.content)) {
+          for (let k = 0; k < b.content.length; k++) {
+            const sub = b.content[k];
+            if (opts.stripImages && sub?.type === "image") {
+              stats.savedChars += JSON.stringify(sub).length;
+              stats.strippedImages++;
+              b.content[k] = { type: "text", text: "[llmdiet: image omitted — server running with vision off; inspect text/DOM/logs instead]" };
+            } else if (sub?.type === "text" && typeof sub.text === "string") {
+              sub.text = optimizeToolText(sub.text, isStale, opts, stats);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function optimizeGeminiContents(data, opts, stats, allowStalePrune, sessionMemory) {
+  const contents = data.contents;
+  const directive = DIRECTIVES[opts.mode];
+  if (directive) {
+    const key = data.system_instruction ? "system_instruction" : "systemInstruction";
+    if (!data[key]) {
+      data[key] = { parts: [{ text: directive }] };
+    } else if (Array.isArray(data[key].parts)) {
+      const has = data[key].parts.some((p) => typeof p?.text === "string" && p.text.includes("[LLMDIET PROTOCOL]"));
+      if (!has) data[key].parts.push({ text: directive });
+    }
+  }
+
+  const isHumanUser = (c) => {
+    const role = c?.role || "user";
+    if (role !== "user" || !Array.isArray(c?.parts)) return false;
+    return !c.parts.some((p) => p?.functionResponse);
+  };
+  let lastHumanIdx = -1;
+  for (let i = contents.length - 1; i >= 0; i--) {
+    if (isHumanUser(contents[i])) {
+      lastHumanIdx = i;
+      break;
+    }
+  }
+  const isFreshHumanTurn = lastHumanIdx === contents.length - 1;
+  if (isFreshHumanTurn && sessionMemory) {
+    sessionMemory.rangesByFile.clear();
+    sessionMemory.redundantReads = 0;
+    sessionMemory.hotFile = null;
+  }
+
+  if (opts.loopBreaker && !isFreshHumanTurn) {
+    const turnPseudo = [];
+    const turnToolTexts = [];
+    const pendingByName = new Map();
+    let callSeq = 0;
+    for (let i = Math.max(0, lastHumanIdx + 1); i < contents.length; i++) {
+      const c = contents[i];
+      if (!Array.isArray(c?.parts)) continue;
+      if (c.role === "model") {
+        const tcs = [];
+        for (const p of c.parts) {
+          if (p?.functionCall?.name) {
+            const id = `g_${++callSeq}`;
+            tcs.push({ id, function: { name: p.functionCall.name, arguments: JSON.stringify(p.functionCall.args ?? {}) } });
+            const q = pendingByName.get(p.functionCall.name) || [];
+            q.push(id);
+            pendingByName.set(p.functionCall.name, q);
+          }
+        }
+        if (tcs.length > 0) turnPseudo.push({ role: "assistant", tool_calls: tcs });
+      } else {
+        for (const p of c.parts) {
+          if (p?.functionResponse) {
+            const name = p.functionResponse.name || "";
+            const q = pendingByName.get(name);
+            const id = q && q.length > 0 ? q.shift() : `g_orphan_${++callSeq}`;
+            const resp = p.functionResponse.response;
+            const txt = typeof resp === "string"
+              ? resp
+              : resp && typeof resp === "object"
+                ? Object.values(resp).filter((v) => typeof v === "string").join("\n") || JSON.stringify(resp)
+                : "";
+            turnToolTexts.push(txt);
+            turnPseudo.push({ role: "tool", tool_call_id: id, content: txt });
+          }
+        }
+      }
+    }
+    const loopRes = evaluateLoopBreakers(turnPseudo, turnToolTexts, opts, sessionMemory);
+    stats.loopAction = loopRes.action;
+    stats.loopStreak = loopRes.streak;
+    stats.loopKind = loopRes.kind;
+    if (loopRes.action === "hard_break" && Array.isArray(data.tools) && data.tools.length > 0) {
+      data.toolConfig = { ...(data.toolConfig || {}), functionCallingConfig: { mode: "NONE" } };
+    }
+    if (loopRes.nudge) {
+      for (let i = contents.length - 1; i >= 0; i--) {
+        if ((contents[i]?.role || "user") === "user" && Array.isArray(contents[i]?.parts)) {
+          contents[i].parts.push({ text: loopRes.nudge });
+          break;
+        }
+      }
+    }
+  }
+
+  const respRefs = [];
+  for (let i = 0; i < contents.length; i++) {
+    if (!Array.isArray(contents[i]?.parts)) continue;
+    for (let j = 0; j < contents[i].parts.length; j++) {
+      if (contents[i].parts[j]?.functionResponse) {
+        respRefs.push(`${i}:${j}`);
+      }
+    }
+  }
+  const candidateStale = computeStaleIndices(respRefs, opts.keepRecentTools, opts.pruneBatch);
+  const staleSet = allowStalePrune ? candidateStale : new Set();
+  if (!allowStalePrune && candidateStale.size > 0) stats.pruningDeferred = true;
+
+  for (let i = 0; i < contents.length; i++) {
+    const c = contents[i];
+    if (!c || !Array.isArray(c.parts)) continue;
+
+    // Strip unsigned historical thought parts strictly before last human turn (never touch thoughtSignature!)
+    if (opts.stripReasoning && c.role === "model" && i < lastHumanIdx) {
+      const kept = [];
+      for (const p of c.parts) {
+        if (p?.thought === true && !p.thoughtSignature && typeof p.text === "string") {
+          stats.savedChars += p.text.length;
+          stats.strippedReasoning++;
+        } else {
+          kept.push(p);
+        }
+      }
+      if (kept.length > 0) c.parts = kept;
+    }
+
+    for (let j = 0; j < c.parts.length; j++) {
+      const p = c.parts[j];
+      if (!p || typeof p !== "object") continue;
+
+      const inlineImg = p.inlineData || p.inline_data;
+      if (opts.stripImages && inlineImg && String(inlineImg.mimeType || inlineImg.mime_type || "").startsWith("image/")) {
+        stats.savedChars += JSON.stringify(p).length;
+        stats.strippedImages++;
+        c.parts[j] = { text: "[llmdiet: image omitted — server running with vision off; inspect text/DOM/logs instead]" };
+        continue;
+      }
+
+      if (p.functionResponse && p.functionResponse.response && typeof p.functionResponse.response === "object") {
+        const isStale = staleSet.has(`${i}:${j}`);
+        const resp = p.functionResponse.response;
+        for (const k of Object.keys(resp)) {
+          if (typeof resp[k] === "string") {
+            resp[k] = optimizeToolText(resp[k], isStale, opts, stats);
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
- * Optimizes an OpenAI-compatible chat/completions or responses payload in place.
+ * Optimizes an OpenAI Chat Completions, OpenAI Responses, Anthropic Messages,
+ * or Google Gemini GenerateContent payload in place.
  * Optional sessionMemory preserves read-thrash detection across client compactions.
  * Returns { data, stats }.
  */
@@ -691,8 +1130,10 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
   stats.estInputTokens = estimatePayloadTokens(data);
   const allowStalePrune = !opts.pruneAboveTokens || stats.estInputTokens >= opts.pruneAboveTokens;
 
-  // Handle /v1/chat/completions (`messages` array)
-  if (Array.isArray(data.messages) && data.messages.length > 0) {
+  // Handle Anthropic /v1/messages vs OpenAI /v1/chat/completions (`messages` array)
+  if (Array.isArray(data.messages) && data.messages.length > 0 && isAnthropicMessagesPayload(data)) {
+    optimizeAnthropicMessages(data, opts, stats, allowStalePrune, sessionMemory);
+  } else if (Array.isArray(data.messages) && data.messages.length > 0) {
     const msgs = data.messages;
     injectDirective(msgs, opts.mode);
 
@@ -997,6 +1438,11 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
         }
       }
     }
+  }
+
+  // Handle Google Gemini :generateContent / :streamGenerateContent (`contents` array)
+  if (Array.isArray(data.contents) && data.contents.length > 0) {
+    optimizeGeminiContents(data, opts, stats, allowStalePrune, sessionMemory);
   }
 
   stats.estSavedTokens = Math.round(stats.savedChars / 4);

@@ -602,3 +602,203 @@ test("foldLogs runs on recent tool outputs on arrival and can be disabled with f
   assert.equal(off.stats.foldedTools, 0);
   assert.equal(off.data.messages[0].content, noisy);
 });
+
+test("Anthropic /v1/messages: folds recent tool_result, smart-prunes stale, preserves cache_control & current thinking signature", () => {
+  const noisyLog = [
+    "=== server.log ===",
+    ...Array.from({ length: 35 }, (_, i) => `2026-12-31T16:00:${String(i).padStart(2, "0")}Z INFO worker-${i % 4} GET /ok?p=${i} 200 10ms`),
+    "ERROR ERR_POOL_EXHAUSTED on 127.0.0.1:5439"
+  ].join("\n");
+
+  const payload = {
+    model: "claude-sonnet-4-6",
+    max_tokens: 4096,
+    system: [{ type: "text", text: "Base Claude prompt", cache_control: { type: "ephemeral" } }],
+    tools: [{ name: "bash", input_schema: { type: "object" } }],
+    messages: [
+      { role: "user", content: "Check server" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "old internal reasoning ".repeat(20), signature: "sig_old" },
+          { type: "tool_use", id: "tu_1", name: "bash", input: { cmd: "cat server.log" } }
+        ]
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_1", content: noisyLog }]
+      },
+      { role: "user", content: "Now check worker" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "current turn reasoning", signature: "sig_cur" },
+          { type: "tool_use", id: "tu_2", name: "bash", input: { cmd: "cat worker.log" } }
+        ]
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_2", content: noisyLog }]
+      }
+    ]
+  };
+
+  const { data, stats } = optimizePayload(payload, { keepRecentTools: 1, pruneBatch: 1, mode: "caveman" });
+  // System cache_control block stays untouched, directive appended as new block
+  assert.equal(data.system.length, 2);
+  assert.deepEqual(data.system[0].cache_control, { type: "ephemeral" });
+  assert.match(data.system[1].text, /\[LLMDIET PROTOCOL\]/);
+
+  // Old thinking stripped (before last human turn), current-turn thinking preserved
+  assert.equal(data.messages[1].content.some((b) => b.type === "thinking"), false);
+  assert.equal(data.messages[4].content.some((b) => b.type === "thinking" && b.signature === "sig_cur"), true);
+  assert.equal(stats.strippedReasoning, 1);
+
+  // Stale tool_result smart-pruned keeping key facts; recent tool_result folded in-place
+  assert.match(data.messages[2].content[0].content, /llmdiet pruned older tool output/);
+  assert.match(data.messages[2].content[0].content, /ERR_POOL_EXHAUSTED/);
+  assert.match(data.messages[5].content[0].content, /llmdiet folded 33 similar lines/);
+  assert.match(data.messages[5].content[0].content, /ERR_POOL_EXHAUSTED/);
+  assert.equal(stats.prunedTools, 1);
+  assert.equal(stats.foldedTools, 1);
+});
+
+test("Anthropic /v1/messages: loop breaker sets Anthropic tool_choice={type:'none'} and unlocks on human reply", () => {
+  const msgs = [{ role: "user", content: "Fix it" }];
+  for (let i = 1; i <= 6; i++) {
+    msgs.push({ role: "assistant", content: [{ type: "tool_use", id: `tu_${i}`, name: "bash", input: { cmd: `run_${i}.py` } }] });
+    msgs.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `tu_${i}`, content: `Traceback: ValueError: bad port 5439 in run_${i}.py` }] });
+  }
+  const tripped = optimizePayload({
+    system: "Agent",
+    tools: [{ name: "bash", input_schema: { type: "object" } }],
+    messages: msgs
+  });
+  assert.equal(tripped.stats.loopAction, "hard_break");
+  assert.deepEqual(tripped.data.tool_choice, { type: "none" });
+  assert.match(tripped.data.messages.at(-1).content.at(-1).text, /CIRCUIT-BREAKER/);
+
+  // Human reply immediately unlocks
+  const unlocked = optimizePayload({
+    system: "Agent",
+    tools: [{ name: "bash", input_schema: { type: "object" } }],
+    messages: [...msgs, { role: "user", content: "Try port 5432 instead" }]
+  });
+  assert.equal(unlocked.stats.loopAction, "none");
+  assert.equal(unlocked.data.tool_choice, undefined);
+});
+
+test("Google Gemini generateContent: folds/prunes functionResponse, preserves thoughtSignature, trips toolConfig NONE", () => {
+  const noisyLog = [
+    "=== api.log ===",
+    ...Array.from({ length: 30 }, (_, i) => `2026-12-31T16:00:${String(i).padStart(2, "0")}Z INFO req=${i} 200 12ms`),
+    "ERROR ECONNREFUSED 127.0.0.1:5439"
+  ].join("\n");
+
+  const payload = {
+    systemInstruction: { parts: [{ text: "Gemini coding agent" }] },
+    tools: [{ functionDeclarations: [{ name: "run_cmd" }] }],
+    contents: [
+      { role: "user", parts: [{ text: "Inspect api" }] },
+      {
+        role: "model",
+        parts: [
+          { thought: true, text: "unsigned old thought ".repeat(15) },
+          { thought: true, text: "signed thought kept", thoughtSignature: "sig_abc" },
+          { functionCall: { name: "run_cmd", args: { cmd: "cat api.log" } } }
+        ]
+      },
+      {
+        role: "user",
+        parts: [{ functionResponse: { name: "run_cmd", response: { output: noisyLog } } }]
+      },
+      { role: "user", parts: [{ text: "Check again", inlineData: { mimeType: "image/png", data: "AAAA" } }] },
+      {
+        role: "model",
+        parts: [{ functionCall: { name: "run_cmd", args: { cmd: "cat api2.log" } } }]
+      },
+      {
+        role: "user",
+        parts: [{ functionResponse: { name: "run_cmd", response: { output: noisyLog } } }]
+      }
+    ]
+  };
+
+  const { data, stats } = optimizePayload(payload, { keepRecentTools: 1, pruneBatch: 1, mode: "caveman", stripImages: true });
+  assert.match(data.systemInstruction.parts.at(-1).text, /\[LLMDIET PROTOCOL\]/);
+  assert.equal(stats.strippedReasoning, 1);
+  // Unsigned thought stripped, thoughtSignature preserved
+  assert.equal(data.contents[1].parts.some((p) => p.thoughtSignature === "sig_abc"), true);
+  assert.equal(data.contents[1].parts.some((p) => p.thought && !p.thoughtSignature), false);
+  // Stale functionResponse keeps object structure + key facts; recent folded
+  assert.equal(typeof data.contents[2].parts[0].functionResponse.response, "object");
+  assert.match(data.contents[2].parts[0].functionResponse.response.output, /llmdiet pruned older tool output/);
+  assert.match(data.contents[2].parts[0].functionResponse.response.output, /ECONNREFUSED/);
+  assert.match(data.contents[5].parts[0].functionResponse.response.output, /llmdiet folded 28 similar lines/);
+
+  // Gemini hard loop breaker sets toolConfig.functionCallingConfig.mode = "NONE"
+  const loopContents = [{ role: "user", parts: [{ text: "Fix build" }] }];
+  for (let i = 1; i <= 6; i++) {
+    loopContents.push({ role: "model", parts: [{ functionCall: { name: "run_cmd", args: { cmd: `t${i}` } } }] });
+    loopContents.push({ role: "user", parts: [{ functionResponse: { name: "run_cmd", response: { error: `Error: ECONNREFUSED on try ${i}` } } }] });
+  }
+  const tripped = optimizePayload({
+    tools: [{ functionDeclarations: [{ name: "run_cmd" }] }],
+    contents: loopContents
+  });
+  assert.equal(tripped.stats.loopAction, "hard_break");
+  assert.equal(tripped.data.toolConfig?.functionCallingConfig?.mode, "NONE");
+});
+
+test("proxy routes and optimizes Anthropic /v1/messages and Gemini :streamGenerateContent end-to-end", async () => {
+  const seen = [];
+  const mockUpstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise((r) => mockUpstream.listen(0, "127.0.0.1", r));
+  const upPort = mockUpstream.address().port;
+  const proxy = createProxyServer({ upstream: `http://127.0.0.1:${upPort}`, keepRecentTools: 1, pruneBatch: 1, quiet: true });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  const pxPort = proxy.address().port;
+
+  // 1. Anthropic /v1/messages
+  const r1 = await fetch(`http://127.0.0.1:${pxPort}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-6",
+      max_tokens: 1024,
+      system: "Sys",
+      messages: [
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "1", content: "OLD".repeat(200) }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "2", content: "NEW" }] }
+      ]
+    })
+  });
+  assert.equal(r1.status, 200);
+  assert.match(seen[0].body.messages[0].content[0].content, /llmdiet pruned/);
+
+  // 2. Gemini :streamGenerateContent?alt=sse
+  const r2 = await fetch(`http://127.0.0.1:${pxPort}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      contents: [
+        { role: "user", parts: [{ functionResponse: { name: "bash", response: { output: "OLD".repeat(200) } } }] },
+        { role: "user", parts: [{ functionResponse: { name: "bash", response: { output: "NEW" } } }] }
+      ]
+    })
+  });
+  assert.equal(r2.status, 200);
+  assert.match(seen[1].body.contents[0].parts[0].functionResponse.response.output, /llmdiet pruned/);
+
+  await new Promise((r) => proxy.close(r));
+  await new Promise((r) => mockUpstream.close(r));
+});
