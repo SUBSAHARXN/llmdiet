@@ -33,12 +33,22 @@ Point your client's OpenAI-compatible base URL at `http://127.0.0.1:8081/v1` ins
 
 ## What it does on each request
 
-1. **Prunes stale tool outputs with fact-preserving smart stubs.** By default, only the last 4 tool responses stay in full. Older outputs shrink to a deterministic stub (`[llmdiet pruned older tool output: 4820 chars | key facts]: ...`) that keeps up to 360 chars of high-signal lines (file headers, errors, ports, config keys, `file:line` refs) while dropping repetitive log noise. In an 8-turn debugging benchmark on Qwen4-35B-A3B, smart stubs lifted early-fact recall from 0/3 to 3/3 for only +336 peak tokens.
-2. **Optional context-budget threshold (`-p, --prune-above-tokens`).** Set `-p 10000` to skip stale-tool pruning while a session is still small (keeping ~80%+ KV cache hit and faster short turns), then automatically engage batch pruning once the raw prompt crosses the threshold.
-3. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
-4. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
-5. **Error-signature doom-loop breaker.** Normalizes tool errors (stripping line numbers, UUIDs, and script numbers so `debug_live21.py` and `debug_live23.py` match). Different errors reset the counter so normal debugging is never interrupted. Hit the exact same error 3 times in a row and `llmdiet` injects a pivot prompt; hit it 6 times in a row and it pauses tool calls (`tool_choice: "none"`) so the agent stops spinning and reports what's blocking it.
-6. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
+1. **In-place repetitive log & progress folding (on arrival).** Strips ANSI escape codes, collapses `\r` progress-bar overwrites, and folds runs of 3+ consecutive lines sharing the same structural template (keeping first and last lines verbatim, e.g. 45 `INFO` access log lines collapse into 3 lines) while leaving unique code, configs, and errors untouched. Because tool outputs enter compact on Turn 1, KV cache prefixes stay intact across turns.
+2. **Prunes stale tool outputs with fact-preserving smart stubs.** By default, only the last 4 tool responses stay in full. Older outputs shrink to a deterministic stub (`[llmdiet pruned older tool output: 4820 chars | key facts]: ...`) that keeps up to 360 chars of high-signal lines (file headers, errors, ports, config keys, `file:line` refs) while dropping repetitive noise.
+3. **Optional context-budget threshold (`-p, --prune-above-tokens`).** Set `-p 10000` to skip stale-tool pruning while a session is still small (keeping ~79%+ KV cache hit and faster short turns), then automatically engage batch pruning once the raw prompt crosses the threshold.
+4. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
+5. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
+6. **5-detector doom-loop circuit breaker.** Catches identical normalized errors, repeated identical tool calls, overlapping file read-thrash, alternating ping-pong cycles (`A->B->A->B`), and cross-compaction read loops — scoped to the current user turn so a human reply immediately unlocks tools.
+7. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
+
+### Measured 8-turn agentic benchmark (RTX 4060 8 GB, Qwen4-35B-A3B, 9 tool calls / ~30 KB logs)
+
+| Setup | Total Prompt | T8 Peak | Comp Tokens | KV Hit | Wall Time | Early-Fact Recall |
+|---|---:|---:|---:|---:|---:|---:|
+| Stock (no proxy) | 77,534 | 14,970 | 1,323 | 81.8% | 131.7 s | 3/3 |
+| `llmdiet v0.2.7` (bare stubs) | 57,598 | 8,527 | 1,091 | 66.4% | 154.4 s | 0/3 |
+| `llmdiet v0.3.0` (`--mode wenyan`) | 15,551 | 2,759 | 863 | 66.4% | 100.4 s | 3/3 |
+| `llmdiet v0.3.0` (`--mode wenyan -p 10000`) | 16,640 | 3,095 | 842 | 78.6% | 56.5 s | 3/3 |
 
 Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP and HTTPS upstreams. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
 
@@ -55,6 +65,7 @@ Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP
 | `-p, --prune-above-tokens <n>` | `0` | Defer stale-tool pruning until est. prompt >= N tokens (`0` = always) |
 | `--stub-max-chars <n>` | `360` | Max key-fact chars preserved inside pruned tool stubs |
 | `--no-smart-stubs` | off | Use bare pruned stubs without key-fact extraction |
+| `--no-fold-logs` | off | Disable in-place ANSI/progress/repetitive-line folding |
 | `--mode <off\|caveman\|wenyan>` | `off` | Optional prompt compression directive |
 | `--no-strip-reasoning` | off | Keep historical `reasoning_content` fields |
 | `--strip-images` | off | Replace `image_url` blocks with text stub (for `--vision off` servers) |

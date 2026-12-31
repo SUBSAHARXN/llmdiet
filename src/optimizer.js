@@ -26,6 +26,7 @@ export const DEFAULT_OPTIONS = {
   pruneBatch: 4,
   maxToolChars: 3000,
   minPruneChars: 200,
+  foldLogs: true,
   smartStubs: true,
   stubMaxChars: 360,
   pruneAboveTokens: 0,
@@ -51,6 +52,100 @@ function computeStaleIndices(indices, keepRecent, batchSize) {
 
 const ERROR_RE =
   /\b([a-z]*error|exception|traceback|failed|failure|fatal|panic|enoent|econnrefused|timeout|timed out|cannot query field|unknown type|invalid value|rejected)\b|"errors"\s*:\s*\[|exit code\s+[1-9]/i;
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+function lineTemplate(line) {
+  return line
+    .trim()
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<ts>")
+    .replace(/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "<t>")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
+    .replace(/0x[0-9a-f]+/gi, "<hex>")
+    .replace(/\b[0-9a-f]{10,}\b/gi, "<id>")
+    .replace(/\d+/g, "#")
+    .replace(/\s+/g, " ");
+}
+
+/**
+ * In-place deterministic folding of noisy tool outputs on arrival:
+ * 1. Strips ANSI escape sequences & collapses \r progress-bar overwrites.
+ * 2. Folds runs of >=3 consecutive lines sharing the same structural template
+ *    (keeping first + last verbatim, e.g. repetitive INFO/access/download/test logs).
+ * 3. Collapses >=3 consecutive blank lines to 1.
+ * Leaves unique code/error/config lines intact and preserves KV cache stability.
+ */
+export function foldToolOutput(text, minFoldChars = 300) {
+  if (typeof text !== "string" || text.length < minFoldChars) {
+    return { text, savedChars: 0, folded: false };
+  }
+  if (text.startsWith("[llmdiet pruned older tool output:")) {
+    return { text, savedChars: 0, folded: false };
+  }
+
+  let cleaned = text.replace(ANSI_RE, "");
+  // Collapse carriage-return progress overwrites within each line
+  if (cleaned.includes("\r")) {
+    cleaned = cleaned
+      .split("\n")
+      .map((rawLine) => {
+        const stripped = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const lastCr = stripped.lastIndexOf("\r");
+        return lastCr >= 0 ? stripped.slice(lastCr + 1) : stripped;
+      })
+      .join("\n");
+  }
+
+  const lines = cleaned.split("\n");
+  if (lines.length < 4) {
+    const saved = text.length - cleaned.length;
+    return saved > 0
+      ? { text: cleaned, savedChars: saved, folded: true }
+      : { text, savedChars: 0, folded: false };
+  }
+
+  const out = [];
+  let i = 0;
+  let didFold = cleaned.length < text.length;
+
+  while (i < lines.length) {
+    // Collapse >=3 consecutive blank lines to 1
+    if (!lines[i].trim()) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      if (j - i >= 3) {
+        out.push("");
+        didFold = true;
+      } else {
+        for (let k = i; k < j; k++) out.push(lines[k]);
+      }
+      i = j;
+      continue;
+    }
+
+    const tmpl = lineTemplate(lines[i]);
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() && lineTemplate(lines[j]) === tmpl) {
+      j++;
+    }
+    const runLen = j - i;
+    if (runLen >= 3) {
+      out.push(lines[i]);
+      out.push(`  [llmdiet folded ${runLen - 2} similar lines]`);
+      out.push(lines[j - 1]);
+      didFold = true;
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    }
+    i = j;
+  }
+
+  if (!didFold) return { text, savedChars: 0, folded: false };
+  const result = out.join("\n");
+  const saved = text.length - result.length;
+  if (saved <= 0) return { text, savedChars: 0, folded: false };
+  return { text: result, savedChars: saved, folded: true };
+}
 
 function truncateText(text, maxChars) {
   if (!maxChars || text.length <= maxChars) return { text, savedChars: 0, truncated: false };
@@ -581,6 +676,7 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
     savedChars: 0,
     estSavedTokens: 0,
     prunedTools: 0,
+    foldedTools: 0,
     truncatedTools: 0,
     strippedReasoning: 0,
     strippedImages: 0,
@@ -758,12 +854,22 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
             stats.savedChars += r.savedChars;
             stats.prunedTools++;
           }
-        } else if (opts.maxToolChars > 0) {
-          const r = truncateText(m.content, opts.maxToolChars);
-          if (r.truncated) {
-            m.content = r.text;
-            stats.savedChars += r.savedChars;
-            stats.truncatedTools++;
+        } else {
+          if (opts.foldLogs) {
+            const rf = foldToolOutput(m.content);
+            if (rf.folded) {
+              m.content = rf.text;
+              stats.savedChars += rf.savedChars;
+              stats.foldedTools++;
+            }
+          }
+          if (opts.maxToolChars > 0) {
+            const r = truncateText(m.content, opts.maxToolChars);
+            if (r.truncated) {
+              m.content = r.text;
+              stats.savedChars += r.savedChars;
+              stats.truncatedTools++;
+            }
           }
         }
       } else if (Array.isArray(m.content)) {
@@ -776,12 +882,22 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
                 stats.savedChars += r.savedChars;
                 stats.prunedTools++;
               }
-            } else if (opts.maxToolChars > 0) {
-              const r = truncateText(part.text, opts.maxToolChars);
-              if (r.truncated) {
-                part.text = r.text;
-                stats.savedChars += r.savedChars;
-                stats.truncatedTools++;
+            } else {
+              if (opts.foldLogs) {
+                const rf = foldToolOutput(part.text);
+                if (rf.folded) {
+                  part.text = rf.text;
+                  stats.savedChars += rf.savedChars;
+                  stats.foldedTools++;
+                }
+              }
+              if (opts.maxToolChars > 0) {
+                const r = truncateText(part.text, opts.maxToolChars);
+                if (r.truncated) {
+                  part.text = r.text;
+                  stats.savedChars += r.savedChars;
+                  stats.truncatedTools++;
+                }
               }
             }
           }
@@ -861,12 +977,22 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
             stats.savedChars += r.savedChars;
             stats.prunedTools++;
           }
-        } else if (opts.maxToolChars > 0) {
-          const r = truncateText(item.output, opts.maxToolChars);
-          if (r.truncated) {
-            item.output = r.text;
-            stats.savedChars += r.savedChars;
-            stats.truncatedTools++;
+        } else {
+          if (opts.foldLogs) {
+            const rf = foldToolOutput(item.output);
+            if (rf.folded) {
+              item.output = rf.text;
+              stats.savedChars += rf.savedChars;
+              stats.foldedTools++;
+            }
+          }
+          if (opts.maxToolChars > 0) {
+            const r = truncateText(item.output, opts.maxToolChars);
+            if (r.truncated) {
+              item.output = r.text;
+              stats.savedChars += r.savedChars;
+              stats.truncatedTools++;
+            }
           }
         }
       }

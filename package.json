@@ -1,10 +1,10 @@
 {
   "name": "llmdiet",
-  "version": "0.2.8",
+  "version": "0.3.0",
   "description": "Zero-dependency local LLM proxy that prunes stale tool outputs, truncates oversized payloads, and strips old reasoning tokens to keep 16K-32K coding agents fast.",
   "type": "module",
   "bin": {
-    "llmdiet": "./bin/llmdiet.js"
+    "llmdiet": "bin/llmdiet.js"
   },
   "main": "./src/proxy.js",
   "exports": {
@@ -41,7 +41,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/SUBSAHARXN/llmdiet.git"
+    "url": "git+https://github.com/SUBSAHARXN/llmdiet.git"
   },
   "homepage": "https://github.com/SUBSAHARXN/llmdiet#readme",
   "bugs": {

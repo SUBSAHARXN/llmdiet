@@ -33,6 +33,7 @@ export function createProxyServer(config = {}) {
     pruneBatch: config.pruneBatch ?? DEFAULT_OPTIONS.pruneBatch,
     maxToolChars: config.maxToolChars ?? DEFAULT_OPTIONS.maxToolChars,
     minPruneChars: config.minPruneChars ?? DEFAULT_OPTIONS.minPruneChars,
+    foldLogs: config.foldLogs ?? DEFAULT_OPTIONS.foldLogs,
     smartStubs: config.smartStubs ?? DEFAULT_OPTIONS.smartStubs,
     stubMaxChars: config.stubMaxChars ?? DEFAULT_OPTIONS.stubMaxChars,
     pruneAboveTokens: config.pruneAboveTokens ?? DEFAULT_OPTIONS.pruneAboveTokens,
@@ -73,6 +74,7 @@ export function createProxyServer(config = {}) {
         if (!quiet && (stats.savedChars > 0 || stats.loopAction !== "none")) {
           const parts = [];
           if (stats.prunedTools) parts.push(`pruned ${stats.prunedTools} old tool${stats.prunedTools > 1 ? "s" : ""}`);
+          if (stats.foldedTools) parts.push(`folded ${stats.foldedTools}`);
           if (stats.truncatedTools) parts.push(`truncated ${stats.truncatedTools}`);
           if (stats.strippedReasoning) parts.push(`stripped ${stats.strippedReasoning} reasoning`);
           if (stats.strippedImages) parts.push(`stripped ${stats.strippedImages} image${stats.strippedImages > 1 ? "s" : ""}`);

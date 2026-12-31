@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { optimizePayload, detectErrorLoop, createSessionMemory, extractErrorSignature, extractKeyFacts } from "../src/optimizer.js";
+import { optimizePayload, detectErrorLoop, createSessionMemory, extractErrorSignature, extractKeyFacts, foldToolOutput } from "../src/optimizer.js";
 import { createProxyServer } from "../src/proxy.js";
 
 test("prunes stale tool outputs beyond keepRecentTools and keeps newest intact", () => {
@@ -550,4 +550,55 @@ test("smartStubs and pruneAboveTokens also apply to /v1/responses input array", 
   );
   assert.equal(r2.stats.prunedTools, 1);
   assert.match(r2.data.input[0].output, /port = 5439/);
+});
+
+test("foldToolOutput collapses repetitive log runs, ANSI codes, and CR progress bars while keeping errors and code intact", () => {
+  const noisy = [
+    "\x1b[32m=== server.log ===\x1b[0m",
+    "Downloading 10%\rDownloading 50%\rDownloading 100%",
+    ...Array.from({ length: 40 }, (_, i) => `2026-12-31T16:00:${String(i).padStart(2, "0")}Z INFO worker-${i % 4} handled GET /api/v1/items?page=${i} 200 14ms`),
+    "2026-12-31T16:41:02Z ERROR db.pool connect failed: ERR_POOL_EXHAUSTED on 127.0.0.1:5439"
+  ].join("\n");
+
+  const r = foldToolOutput(noisy);
+  assert.equal(r.folded, true);
+  assert.ok(r.text.length < noisy.length * 0.25, `expected >75% fold reduction, got ${r.text.length}/${noisy.length}`);
+  assert.doesNotMatch(r.text, /\x1b\[/);
+  assert.doesNotMatch(r.text, /Downloading 10%/);
+  assert.match(r.text, /Downloading 100%/);
+  assert.match(r.text, /llmdiet folded 38 similar lines/);
+  assert.match(r.text, /ERR_POOL_EXHAUSTED on 127\.0\.0\.1:5439/);
+
+  // Unique source code lines must NOT be folded
+  const code = [
+    "import { Pool } from 'pg';",
+    "export const pool = new Pool({ host: '127.0.0.1', port: 5439, max: 4 });",
+    "export async function query(sql: string, params?: any[]) {",
+    "  const client = await pool.connect();",
+    "  try { return await client.query(sql, params); }",
+    "  finally { client.release(); }",
+    "}",
+    "export async function health() { return query('SELECT 1'); }",
+    "export function closePool() { return pool.end(); }"
+  ].join("\n");
+  const rc = foldToolOutput(code);
+  assert.equal(rc.folded, false);
+  assert.equal(rc.text, code);
+});
+
+test("foldLogs runs on recent tool outputs on arrival and can be disabled with foldLogs=false", () => {
+  const noisy = [
+    "=== api.log ===",
+    ...Array.from({ length: 30 }, (_, i) => `2026-12-31T16:00:${String(i).padStart(2, "0")}Z INFO ok req=${i} 200 11ms`),
+    "ERROR ECONNREFUSED 127.0.0.1:5439"
+  ].join("\n");
+
+  const on = optimizePayload({ messages: [{ role: "tool", content: noisy }] });
+  assert.equal(on.stats.foldedTools, 1);
+  assert.match(on.data.messages[0].content, /llmdiet folded 28 similar lines/);
+  assert.match(on.data.messages[0].content, /ECONNREFUSED/);
+
+  const off = optimizePayload({ messages: [{ role: "tool", content: noisy }] }, { foldLogs: false });
+  assert.equal(off.stats.foldedTools, 0);
+  assert.equal(off.data.messages[0].content, noisy);
 });

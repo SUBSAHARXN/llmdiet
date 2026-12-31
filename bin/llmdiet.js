@@ -20,6 +20,7 @@ Options:
   -p, --prune-above-tokens <n>   Defer stale-tool pruning until est. prompt >= N tokens; 0 = always (default: 0)
       --stub-max-chars <n>       Max key-fact chars kept inside pruned tool stubs (default: 360)
       --no-smart-stubs           Use bare pruned stubs without key-fact extraction
+      --no-fold-logs             Disable in-place ANSI/progress/repetitive-line folding on tool outputs
       --mode <off|caveman|wenyan> Optional system prompt compression mode (default: off)
       --no-strip-reasoning       Keep historical reasoning_content fields
       --strip-images             Replace image_url blocks with text stub (for --vision off servers)
@@ -44,6 +45,7 @@ function parseArgs(argv) {
     pruneBatch: 4,
     maxToolChars: 3000,
     pruneAboveTokens: 0,
+    foldLogs: true,
     smartStubs: true,
     stubMaxChars: 360,
     mode: "off",
@@ -108,6 +110,9 @@ function parseArgs(argv) {
       case "--no-smart-stubs":
         cfg.smartStubs = false;
         break;
+      case "--no-fold-logs":
+        cfg.foldLogs = false;
+        break;
       case "--mode": {
         const val = next();
         if (!(val in DIRECTIVES)) {
@@ -152,7 +157,7 @@ server.listen(cfg.listen, cfg.host, () => {
     `llmdiet v${pkg.version} listening on http://${cfg.host}:${cfg.listen}/v1 -> ${cfg.upstream}`
   );
   console.log(
-    `  keep-recent-tools=${cfg.keepRecentTools} (batch=${cfg.pruneBatch}${cfg.pruneAboveTokens ? `, above=${cfg.pruneAboveTokens}tok` : ""}) | smart-stubs=${cfg.smartStubs ? cfg.stubMaxChars : "off"} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
+    `  keep-recent-tools=${cfg.keepRecentTools} (batch=${cfg.pruneBatch}${cfg.pruneAboveTokens ? `, above=${cfg.pruneAboveTokens}tok` : ""}) | fold-logs=${cfg.foldLogs ? "on" : "off"} | smart-stubs=${cfg.smartStubs ? cfg.stubMaxChars : "off"} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
   );
 });
 
