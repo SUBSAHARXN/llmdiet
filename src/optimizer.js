@@ -26,6 +26,9 @@ export const DEFAULT_OPTIONS = {
   pruneBatch: 4,
   maxToolChars: 3000,
   minPruneChars: 200,
+  smartStubs: true,
+  stubMaxChars: 360,
+  pruneAboveTokens: 0,
   mode: "off",
   stripReasoning: true,
   stripImages: false,
@@ -57,9 +60,142 @@ function truncateText(text, maxChars) {
   return { text: out, savedChars: Math.max(0, text.length - out.length), truncated: true };
 }
 
-function pruneText(text, minPruneChars) {
+const FACT_CRITICAL_RE =
+  /\b(error|fatal|panic|critical|exception|traceback|failed|fail\b|err_[a-z0-9_]+|econnrefused|enoent|eaddrinuse|etimedout|timeout|timed out|bug:|fixme:|todo:)\b|exit code\s+[1-9]|\b(500|502|503|504|401|403|404)\b/i;
+const FACT_CONFIG_RE =
+  /\b(warn|warning|export\s+(?:default\s+)?(?:const|let|var|async\s+function|function|class)|def\s+\w+|class\s+\w+|func\s+\w+|new\s+Pool|createPool|listen\s*\(|on branch\s+\S+|modified:|deleted:|untracked)\b|\b(port|host|max|timeout|endpoint|database|version|scripts|dependencies)\s*[:=]/i;
+const FACT_REF_RE =
+  /[\w.-]+\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|c|cpp|h|java|cs|ps1|sh|json|ya?ml|toml|sql|env|log):\d+|\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b|localhost:\d+|\bPID=\d+\b/i;
+const FACT_HEADER_RE = /^(?:={2,}|\/\/|#|---|\+\+\+|diff --git\b)/;
+const FACT_NOISE_INFO_RE = /\bINFO\b.*\b200\b.*\b\d+ms\b/;
+const FACT_JSON_SUMMARY_RE = /^\s*\{.*["']\w+["']\s*:.+\}\s*$/;
+
+/**
+ * Deterministically extracts compact high-signal lines (headers, errors, ports,
+ * config keys, exports, file:line refs) from a tool output before pruning.
+ * Pure regex/heuristics: zero dependencies, zero LLM calls, KV-cache stable.
+ */
+export function extractKeyFacts(text, maxChars = 360) {
+  if (typeof text !== "string" || !text || maxChars <= 0) return "";
+  const rawLines = text.split(/\r?\n/);
+  if (rawLines.length === 0) return "";
+
+  const candidates = [];
+  const seenKeys = new Set();
+
+  for (let idx = 0; idx < rawLines.length; idx++) {
+    const line = rawLines[idx].trim();
+    if (!line || line.length < 4) continue;
+    if (/^[-=_*#`~{}\[\],.;:]+$/.test(line)) continue;
+
+    let score = 0;
+    const isHeader =
+      idx === 0 &&
+      line.length <= 100 &&
+      (FACT_HEADER_RE.test(line) || /[\\/][\w.-]+\.\w+/.test(line));
+    if (isHeader) score += 6;
+
+    const hasCrit = FACT_CRITICAL_RE.test(line);
+    const hasCfg = FACT_CONFIG_RE.test(line);
+    const hasRef = FACT_REF_RE.test(line);
+    const hasJson = FACT_JSON_SUMMARY_RE.test(line) && line.length <= 220;
+
+    if (hasCrit) score += 5;
+    if (hasCfg) score += 4;
+    if (hasRef) score += 3;
+    if (hasJson) score += 3;
+
+    if (!hasCrit && FACT_NOISE_INFO_RE.test(line)) score -= 5;
+
+    if (score < 3) continue;
+
+    // Deduplicate near-identical repeated lines (normalize numbers/hex)
+    const dedupeKey = line
+      .toLowerCase()
+      .replace(/[0-9a-f]{8,}/g, "#")
+      .replace(/\d+/g, "#")
+      .replace(/\s+/g, " ")
+      .slice(0, 80);
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    candidates.push({ idx, score, isHeader, line });
+  }
+
+  if (candidates.length === 0) return "";
+
+  // Sort by priority (header first, then highest score, then later lines win ties for logs/tails)
+  candidates.sort((a, b) => {
+    if (a.isHeader !== b.isHeader) return a.isHeader ? -1 : 1;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.idx - b.idx;
+  });
+
+  const picked = [];
+  let used = 0;
+  for (const c of candidates) {
+    const clip = c.line.length > 160 ? `${c.line.slice(0, 157)}...` : c.line;
+    const cost = clip.length + (picked.length > 0 ? 1 : 0);
+    if (used + cost > maxChars) {
+      if (picked.length === 0 && maxChars >= 40) {
+        picked.push({ idx: c.idx, text: `${clip.slice(0, maxChars - 3)}...` });
+      }
+      continue;
+    }
+    picked.push({ idx: c.idx, text: clip });
+    used += cost;
+    if (used >= maxChars - 16) break;
+  }
+
+  picked.sort((a, b) => a.idx - b.idx);
+  return picked.map((p) => p.text).join("\n");
+}
+
+export function estimatePayloadTokens(data) {
+  if (!data || typeof data !== "object") return 0;
+  let chars = 0;
+  const addContent = (c) => {
+    if (typeof c === "string") chars += c.length;
+    else if (Array.isArray(c)) {
+      for (const p of c) {
+        if (typeof p === "string") chars += p.length;
+        else if (p && typeof p.text === "string") chars += p.text.length;
+        else if (p) chars += 120;
+      }
+    }
+  };
+  if (typeof data.instructions === "string") chars += data.instructions.length;
+  if (Array.isArray(data.tools)) chars += JSON.stringify(data.tools).length;
+  if (Array.isArray(data.messages)) {
+    for (const m of data.messages) {
+      if (!m || typeof m !== "object") continue;
+      addContent(m.content);
+      if (Array.isArray(m.tool_calls)) chars += JSON.stringify(m.tool_calls).length;
+    }
+  }
+  if (Array.isArray(data.input)) {
+    for (const item of data.input) {
+      if (!item || typeof item !== "object") continue;
+      addContent(item.content);
+      if (typeof item.output === "string") chars += item.output.length;
+      if (typeof item.arguments === "string") chars += item.arguments.length;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+function pruneText(text, minPruneChars, smartStubs = true, stubMaxChars = 360) {
   if (text.length <= minPruneChars) return { text, savedChars: 0, pruned: false };
-  const out = `[llmdiet pruned older tool output: ${text.length} chars]`;
+  const bare = `[llmdiet pruned older tool output: ${text.length} chars]`;
+  if (!smartStubs || stubMaxChars <= 0) {
+    return { text: bare, savedChars: Math.max(0, text.length - bare.length), pruned: true };
+  }
+  const facts = extractKeyFacts(text, stubMaxChars);
+  if (!facts) {
+    return { text: bare, savedChars: Math.max(0, text.length - bare.length), pruned: true };
+  }
+  const smart = `[llmdiet pruned older tool output: ${text.length} chars | key facts]:\n${facts}`;
+  const out = smart.length < Math.floor(text.length * 0.85) ? smart : bare;
   return { text: out, savedChars: Math.max(0, text.length - out.length), pruned: true };
 }
 
@@ -448,11 +584,16 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
     truncatedTools: 0,
     strippedReasoning: 0,
     strippedImages: 0,
+    estInputTokens: 0,
+    pruningDeferred: false,
     loopStreak: 0,
     loopAction: "none" // "none" | "soft_pivot" | "hard_break"
   };
 
   if (!data || typeof data !== "object") return { data, stats };
+
+  stats.estInputTokens = estimatePayloadTokens(data);
+  const allowStalePrune = !opts.pruneAboveTokens || stats.estInputTokens >= opts.pruneAboveTokens;
 
   // Handle /v1/chat/completions (`messages` array)
   if (Array.isArray(data.messages) && data.messages.length > 0) {
@@ -581,7 +722,9 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
       }
     }
 
-    const staleSet = computeStaleIndices(toolIndices, opts.keepRecentTools, opts.pruneBatch);
+    const candidateStale = computeStaleIndices(toolIndices, opts.keepRecentTools, opts.pruneBatch);
+    const staleSet = allowStalePrune ? candidateStale : new Set();
+    if (!allowStalePrune && candidateStale.size > 0) stats.pruningDeferred = true;
 
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
@@ -609,7 +752,7 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
 
       if (typeof m.content === "string") {
         if (staleSet.has(i)) {
-          const r = pruneText(m.content, opts.minPruneChars);
+          const r = pruneText(m.content, opts.minPruneChars, opts.smartStubs, opts.stubMaxChars);
           if (r.pruned) {
             m.content = r.text;
             stats.savedChars += r.savedChars;
@@ -627,7 +770,7 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
         for (const part of m.content) {
           if (part?.type === "text" && typeof part.text === "string") {
             if (staleSet.has(i)) {
-              const r = pruneText(part.text, opts.minPruneChars);
+              const r = pruneText(part.text, opts.minPruneChars, opts.smartStubs, opts.stubMaxChars);
               if (r.pruned) {
                 part.text = r.text;
                 stats.savedChars += r.savedChars;
@@ -695,7 +838,9 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
       }
     }
 
-    const staleSet = computeStaleIndices(outIndices, opts.keepRecentTools, opts.pruneBatch);
+    const candidateStale = computeStaleIndices(outIndices, opts.keepRecentTools, opts.pruneBatch);
+    const staleSet = allowStalePrune ? candidateStale : new Set();
+    if (!allowStalePrune && candidateStale.size > 0) stats.pruningDeferred = true;
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -710,7 +855,7 @@ export function optimizePayload(data, userOpts = {}, sessionMemory = null) {
 
       if (item.type === "function_call_output" && typeof item.output === "string") {
         if (staleSet.has(i)) {
-          const r = pruneText(item.output, opts.minPruneChars);
+          const r = pruneText(item.output, opts.minPruneChars, opts.smartStubs, opts.stubMaxChars);
           if (r.pruned) {
             item.output = r.text;
             stats.savedChars += r.savedChars;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { optimizePayload, detectErrorLoop, createSessionMemory } from "../src/optimizer.js";
+import { optimizePayload, detectErrorLoop, createSessionMemory, extractErrorSignature, extractKeyFacts } from "../src/optimizer.js";
 import { createProxyServer } from "../src/proxy.js";
 
 test("prunes stale tool outputs beyond keepRecentTools and keeps newest intact", () => {
@@ -436,4 +436,118 @@ test("circuit-breaker unlocks immediately when user replies (no permanent tool_c
   }, {}, mem);
   assert.equal(stillUnlocked.stats.loopAction, "none");
   assert.notEqual(stillUnlocked.data.tool_choice, "none");
+});
+
+test("smartStubs preserves high-signal errors/ports/configs while pruning routine log noise", () => {
+  const noisyLog = [
+    "=== C:\\Work\\api\\logs\\server.log ===",
+    ...Array.from({ length: 45 }, (_, i) => `2026-12-31T16:00:${String(i).padStart(2, "0")}Z INFO worker-1 handled GET /api/v1/items?page=${i} 200 14ms`),
+    "2026-12-31T16:41:02Z ERROR db.pool connect failed: ERR_POOL_EXHAUSTED on 127.0.0.1:5439 (waiting=48, active=4)",
+    "2026-12-31T16:41:04Z WARN proxy upstream timeout 502 Bad Gateway"
+  ].join("\n");
+
+  const noisyDb = [
+    "// C:\\Work\\api\\src\\db.ts",
+    ...Array.from({ length: 40 }, (_, i) => `// comment filler line ${i} padding text for file`),
+    "export const pool = new Pool({ host: '127.0.0.1', port: 5439, max: 4 });",
+    "export async function query(sql: string) { return pool.connect(); } // BUG: missing client.release()"
+  ].join("\n");
+
+  const payload = {
+    messages: [
+      { role: "system", content: "You are a coding agent." },
+      { role: "tool", content: noisyLog },
+      { role: "tool", content: noisyDb },
+      { role: "tool", content: "recent_1" },
+      { role: "tool", content: "recent_2" }
+    ]
+  };
+
+  const { data, stats } = optimizePayload(payload, { keepRecentTools: 2, pruneBatch: 2 });
+  assert.equal(stats.prunedTools, 2);
+
+  const s1 = data.messages[1].content;
+  const s2 = data.messages[2].content;
+  assert.ok(s1.startsWith("[llmdiet pruned older tool output:"));
+  assert.match(s1, /ERR_POOL_EXHAUSTED/);
+  assert.match(s1, /127\.0\.0\.1:5439/);
+  assert.doesNotMatch(s1, /GET \/api\/v1\/items/);
+  assert.ok(s1.length < noisyLog.length * 0.25, `expected >75% reduction, got ${s1.length}/${noisyLog.length}`);
+
+  assert.match(s2, /port: 5439/);
+  assert.match(s2, /max: 4/);
+  assert.match(s2, /BUG: missing client\.release/);
+
+  // Pruned smart stubs MUST NOT trigger error loop breaker
+  assert.equal(extractErrorSignature(s1), null);
+  assert.equal(extractErrorSignature(s2), null);
+
+  // Deterministic across repeated calls (KV-cache prefix stability)
+  const again = extractKeyFacts(noisyLog, 360);
+  assert.equal(again, extractKeyFacts(noisyLog, 360));
+});
+
+test("smartStubs=false uses bare stub without key facts", () => {
+  const noisyLog = [
+    "=== server.log ===",
+    "x".repeat(400),
+    "ERROR ERR_POOL_EXHAUSTED on 127.0.0.1:5439"
+  ].join("\n");
+  const { data } = optimizePayload(
+    { messages: [{ role: "tool", content: noisyLog }, { role: "tool", content: "new" }] },
+    { keepRecentTools: 1, pruneBatch: 1, smartStubs: false }
+  );
+  assert.match(data.messages[0].content, /^\[llmdiet pruned older tool output: \d+ chars\]$/);
+});
+
+test("pruneAboveTokens defers stale pruning below threshold and fires monotonically above it", () => {
+  const makeTools = (count, size) => ({
+    messages: [
+      { role: "system", content: "Agent." },
+      ...Array.from({ length: count }, (_, i) => ({
+        role: "tool",
+        content: `=== file_${i}.log ===\n${"INFO ok 200 10ms\n".repeat(size)}\nERROR E_FAIL_${i} on 127.0.0.1:543${i}`
+      }))
+    ]
+  });
+
+  // Below 5000 tokens (~20000 chars): 6 tools (~4000 chars = ~1000 tok) -> deferred!
+  const small = optimizePayload(makeTools(6, 30), { keepRecentTools: 2, pruneBatch: 2, pruneAboveTokens: 5000 });
+  assert.equal(small.stats.prunedTools, 0);
+  assert.equal(small.stats.pruningDeferred, true);
+  assert.ok(small.stats.estInputTokens < 5000);
+
+  // Above 2000 tokens (~16000 chars = ~4000 tok) -> prunes batch of 4 with smart stubs!
+  const big = optimizePayload(makeTools(6, 150), { keepRecentTools: 2, pruneBatch: 4, pruneAboveTokens: 2000 });
+  assert.equal(big.stats.prunedTools, 4);
+  assert.equal(big.stats.pruningDeferred, false);
+  assert.match(big.data.messages[1].content, /E_FAIL_0/);
+  assert.doesNotMatch(big.data.messages[5].content, /llmdiet pruned/);
+});
+
+test("smartStubs and pruneAboveTokens also apply to /v1/responses input array", () => {
+  const bigOut = `=== worker.ts ===\n${"line padding text\n".repeat(40)}\nexport const port = 5439; // BUG: leak`;
+  const r1 = optimizePayload(
+    {
+      input: [
+        { type: "function_call_output", output: bigOut },
+        { type: "function_call_output", output: "recent" }
+      ]
+    },
+    { keepRecentTools: 1, pruneBatch: 1, pruneAboveTokens: 10000 }
+  );
+  assert.equal(r1.stats.prunedTools, 0);
+  assert.equal(r1.stats.pruningDeferred, true);
+
+  const r2 = optimizePayload(
+    {
+      input: [
+        { type: "function_call_output", output: bigOut },
+        { type: "function_call_output", output: "recent" }
+      ]
+    },
+    { keepRecentTools: 1, pruneBatch: 1, pruneAboveTokens: 0 }
+  );
+  assert.equal(r2.stats.prunedTools, 1);
+  assert.match(r2.data.input[0].output, /port = 5439/);
 });

@@ -17,6 +17,9 @@ Options:
   -k, --keep-recent-tools <n>    Keep last N tool outputs in full; 0 disables pruning (default: 4)
   -b, --prune-batch <n>          Prune old tools in chunks of N to preserve KV cache (default: 4)
   -m, --max-tool-chars <n>       Truncate single tool output over N chars; 0 disables (default: 3000)
+  -p, --prune-above-tokens <n>   Defer stale-tool pruning until est. prompt >= N tokens; 0 = always (default: 0)
+      --stub-max-chars <n>       Max key-fact chars kept inside pruned tool stubs (default: 360)
+      --no-smart-stubs           Use bare pruned stubs without key-fact extraction
       --mode <off|caveman|wenyan> Optional system prompt compression mode (default: off)
       --no-strip-reasoning       Keep historical reasoning_content fields
       --strip-images             Replace image_url blocks with text stub (for --vision off servers)
@@ -40,6 +43,9 @@ function parseArgs(argv) {
     keepRecentTools: 4,
     pruneBatch: 4,
     maxToolChars: 3000,
+    pruneAboveTokens: 0,
+    smartStubs: true,
+    stubMaxChars: 360,
     mode: "off",
     stripReasoning: true,
     stripImages: false,
@@ -92,6 +98,16 @@ function parseArgs(argv) {
       case "--max-tool-chars":
         cfg.maxToolChars = Number(next());
         break;
+      case "-p":
+      case "--prune-above-tokens":
+        cfg.pruneAboveTokens = Number(next());
+        break;
+      case "--stub-max-chars":
+        cfg.stubMaxChars = Number(next());
+        break;
+      case "--no-smart-stubs":
+        cfg.smartStubs = false;
+        break;
       case "--mode": {
         const val = next();
         if (!(val in DIRECTIVES)) {
@@ -136,7 +152,7 @@ server.listen(cfg.listen, cfg.host, () => {
     `llmdiet v${pkg.version} listening on http://${cfg.host}:${cfg.listen}/v1 -> ${cfg.upstream}`
   );
   console.log(
-    `  keep-recent-tools=${cfg.keepRecentTools} (batch=${cfg.pruneBatch}) | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
+    `  keep-recent-tools=${cfg.keepRecentTools} (batch=${cfg.pruneBatch}${cfg.pruneAboveTokens ? `, above=${cfg.pruneAboveTokens}tok` : ""}) | smart-stubs=${cfg.smartStubs ? cfg.stubMaxChars : "off"} | max-tool-chars=${cfg.maxToolChars} | mode=${cfg.mode} | strip-reasoning=${cfg.stripReasoning} | loop-breaker=${cfg.loopBreaker ? `${cfg.loopSoft}/${cfg.loopHard}` : "off"}`
   );
 });
 

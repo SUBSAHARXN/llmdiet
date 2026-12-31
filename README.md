@@ -33,11 +33,12 @@ Point your client's OpenAI-compatible base URL at `http://127.0.0.1:8081/v1` ins
 
 ## What it does on each request
 
-1. **Prunes stale tool outputs.** By default, only the last 4 tool responses stay in full. Anything older (and over 200 chars) shrinks to `[llmdiet pruned older tool output: 4820 chars]`.
-2. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
-3. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
-4. **Error-signature doom-loop breaker.** Normalizes tool errors (stripping line numbers, UUIDs, and script numbers so `debug_live21.py` and `debug_live23.py` match). Different errors reset the counter so normal debugging is never interrupted. Hit the exact same error 3 times in a row and `llmdiet` injects a pivot prompt; hit it 6 times in a row and it pauses tool calls (`tool_choice: "none"`) so the agent stops spinning and reports what's blocking it.
-5. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
+1. **Prunes stale tool outputs with fact-preserving smart stubs.** By default, only the last 4 tool responses stay in full. Older outputs shrink to a deterministic stub (`[llmdiet pruned older tool output: 4820 chars | key facts]: ...`) that keeps up to 360 chars of high-signal lines (file headers, errors, ports, config keys, `file:line` refs) while dropping repetitive log noise. In an 8-turn debugging benchmark on Qwen4-35B-A3B, smart stubs lifted early-fact recall from 0/3 to 3/3 for only +336 peak tokens.
+2. **Optional context-budget threshold (`-p, --prune-above-tokens`).** Set `-p 10000` to skip stale-tool pruning while a session is still small (keeping ~80%+ KV cache hit and faster short turns), then automatically engage batch pruning once the raw prompt crosses the threshold.
+3. **Truncates huge single tool dumps.** Outputs over 3,000 chars get sliced to head + tail so you keep the command header and the actual error at the bottom without burning 10K tokens on build noise.
+4. **Strips old `reasoning_content`.** Past chain-of-thought blocks don't need to be fed back into every future turn.
+5. **Error-signature doom-loop breaker.** Normalizes tool errors (stripping line numbers, UUIDs, and script numbers so `debug_live21.py` and `debug_live23.py` match). Different errors reset the counter so normal debugging is never interrupted. Hit the exact same error 3 times in a row and `llmdiet` injects a pivot prompt; hit it 6 times in a row and it pauses tool calls (`tool_choice: "none"`) so the agent stops spinning and reports what's blocking it.
+6. **Optional output compression (`--mode`).** Off by default so it never messes with models that don't like prompt tweaks. Turn on `--mode caveman` for terse English replies, or `--mode wenyan` for Qwen/DeepSeek models that save reasoning tokens by thinking in Classical Chinese internally.
 
 Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP and HTTPS upstreams. Cancelling a generation in your client aborts the upstream request so your GPU stops immediately.
 
@@ -51,8 +52,12 @@ Works with `/v1/chat/completions`, `/v1/responses`, SSE streaming, and both HTTP
 | `-k, --keep-recent-tools <n>` | `4` | Keep last N tool results intact (`0` disables pruning) |
 | `-b, --prune-batch <n>` | `4` | Prune old tools in batches of N so 3 of 4 turns keep 99% KV cache |
 | `-m, --max-tool-chars <n>` | `3000` | Head+tail cap per tool output (`0` disables truncation) |
+| `-p, --prune-above-tokens <n>` | `0` | Defer stale-tool pruning until est. prompt >= N tokens (`0` = always) |
+| `--stub-max-chars <n>` | `360` | Max key-fact chars preserved inside pruned tool stubs |
+| `--no-smart-stubs` | off | Use bare pruned stubs without key-fact extraction |
 | `--mode <off\|caveman\|wenyan>` | `off` | Optional prompt compression directive |
 | `--no-strip-reasoning` | off | Keep historical `reasoning_content` fields |
+| `--strip-images` | off | Replace `image_url` blocks with text stub (for `--vision off` servers) |
 | `--no-loop-breaker` | off | Disable error-signature doom-loop breaker |
 | `--loop-soft <n>` | `3` | Consecutive identical errors before pivot nudge |
 | `--loop-hard <n>` | `6` | Consecutive identical errors before pausing tools |
